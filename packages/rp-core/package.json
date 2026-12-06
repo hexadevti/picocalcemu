@@ -1,0 +1,54 @@
+{
+  "name": "@picocalc/rp-core",
+  "version": "1.4.3",
+  "description": "Raspberry Pi Pico (RP2040) Emulator",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wokwi/rp2040js.git"
+  },
+  "keywords": [
+    "rp2040",
+    "raspberry pi pico",
+    "emulator"
+  ],
+  "author": "Uri Shaked <uri@wokwi.com>",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "rimraf dist && tsc && tsc -p tsconfig.cjs.json && node build-scripts/dist-package-json",
+    "format:check": "prettier --check **/*.{ts,js} !**/dist/** !**/node_modules/**",
+    "lint": "eslint . --ext .ts",
+    "start": "tsx demo/emulator-run.ts",
+    "start:micropython": "tsx demo/micropython-run.ts",
+    "start:circuitpython": "tsx demo/micropython-run.ts --circuitpython",
+    "start:gdbdiff": "tsx debug/gdbdiff.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:micropython-spi": "tsx test/micropython-spi-test.ts"
+  },
+  "devDependencies": {
+    "@types/minimist": "^1.2.2",
+    "@types/node": "^20",
+    "@typescript-eslint/eslint-plugin": "^6.7.3",
+    "@typescript-eslint/parser": "^6.7.3",
+    "eslint": "^8.50.0",
+    "husky": "^8.0.3",
+    "lint-staged": "^15.4.3",
+    "minimist": "^1.2.7",
+    "prettier": "^3.0.3",
+    "prettier-plugin-organize-imports": "^4.3.0",
+    "rimraf": "^5.0.5",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "uf2": "^1.0.0",
+    "vitest": "^4.1.9"
+  },
+  "private": true
+}

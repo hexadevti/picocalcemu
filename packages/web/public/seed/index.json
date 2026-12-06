@@ -1,0 +1,401 @@
+{
+ "source": "clockworkpi/PicoCalc Bin/PicoCalc SD",
+ "files": [
+  {
+   "path": "BOOT2040.uf2",
+   "size": 92160
+  },
+  {
+   "path": "BellLabs_Fine.mp3",
+   "size": 2133632
+  },
+  {
+   "path": "Chessnovice_johnybot.nes",
+   "size": 40976
+  },
+  {
+   "path": "MACHIKAP.INI",
+   "size": 4598
+  },
+  {
+   "path": "bifdiag.bas",
+   "size": 423
+  },
+  {
+   "path": "bootloader_pico.uf2",
+   "size": 22016
+  },
+  {
+   "path": "cc/edit.lua",
+   "size": 25037
+  },
+  {
+   "path": "cc/expect.lua",
+   "size": 4857
+  },
+  {
+   "path": "cc/internal/menu.lua",
+   "size": 2850
+  },
+  {
+   "path": "cc/internal/syntax/errors.lua",
+   "size": 22834
+  },
+  {
+   "path": "cc/internal/syntax/init.lua",
+   "size": 5212
+  },
+  {
+   "path": "cc/internal/syntax/lexer.lua",
+   "size": 16508
+  },
+  {
+   "path": "cc/internal/syntax/parser.lua",
+   "size": 83302
+  },
+  {
+   "path": "cc/pretty.lua",
+   "size": 18745
+  },
+  {
+   "path": "fonts/6x10.fnt",
+   "size": 2557
+  },
+  {
+   "path": "fonts/Acer8x8.fnt",
+   "size": 2047
+  },
+  {
+   "path": "fonts/HP6x8.fnt",
+   "size": 2047
+  },
+  {
+   "path": "fonts/HP8x8.fnt",
+   "size": 2047
+  },
+  {
+   "path": "fonts/Haxor12.fnt",
+   "size": 3577
+  },
+  {
+   "path": "fonts/ProggyClean.fnt",
+   "size": 3322
+  },
+  {
+   "path": "lorenz.bas",
+   "size": 550
+  },
+  {
+   "path": "lua/asteroids.lua",
+   "size": 6331
+  },
+  {
+   "path": "lua/boxworld.bmp",
+   "size": 44870
+  },
+  {
+   "path": "lua/boxworld.lua",
+   "size": 24519
+  },
+  {
+   "path": "lua/browser.lua",
+   "size": 1916
+  },
+  {
+   "path": "lua/bubble.lua",
+   "size": 1006
+  },
+  {
+   "path": "lua/mandelbrot.lua",
+   "size": 2511
+  },
+  {
+   "path": "lua/piano.lua",
+   "size": 2101
+  },
+  {
+   "path": "main.lua",
+   "size": 185
+  },
+  {
+   "path": "mand.bas",
+   "size": 847
+  },
+  {
+   "path": "pico1-apps/MicroPython_fa8b24c.uf2",
+   "size": 780288
+  },
+  {
+   "path": "pico1-apps/PicoCalc_Fuzix_v1.0.uf2",
+   "size": 151552
+  },
+  {
+   "path": "pico1-apps/PicoCalc_MP3Player_v0.5.uf2",
+   "size": 413696
+  },
+  {
+   "path": "pico1-apps/PicoCalc_NES_v1.0.uf2",
+   "size": 297984
+  },
+  {
+   "path": "pico1-apps/PicoCalc_uLisp_v1.1.uf2",
+   "size": 406528
+  },
+  {
+   "path": "pico1-apps/PicoMite_v6.02.01b4_beta.uf2",
+   "size": 1645568
+  },
+  {
+   "path": "pico1-apps/Picoware_v1.6.9.uf2",
+   "size": 1535488
+  },
+  {
+   "path": "pico1-apps/phyllosoma_kb.uf2",
+   "size": 398848
+  },
+  {
+   "path": "pico1-apps/picolua_daf20a2.uf2",
+   "size": 1281024
+  },
+  {
+   "path": "picocalc.bmp",
+   "size": 307254
+  },
+  {
+   "path": "picoware/apps/Calculator.mpy",
+   "size": 5942
+  },
+  {
+   "path": "picoware/apps/FlipSocial.mpy",
+   "size": 1977
+  },
+  {
+   "path": "picoware/apps/Graph.mpy",
+   "size": 4176
+  },
+  {
+   "path": "picoware/apps/Serial Terminal.mpy",
+   "size": 1827
+  },
+  {
+   "path": "picoware/apps/Text Editor.mpy",
+   "size": 2816
+  },
+  {
+   "path": "picoware/apps/Weather.mpy",
+   "size": 3107
+  },
+  {
+   "path": "picoware/apps/cat-fact.mpy",
+   "size": 842
+  },
+  {
+   "path": "picoware/apps/counter.mpy",
+   "size": 817
+  },
+  {
+   "path": "picoware/apps/flip_social/__init__.py",
+   "size": 0
+  },
+  {
+   "path": "picoware/apps/flip_social/password.mpy",
+   "size": 1073
+  },
+  {
+   "path": "picoware/apps/flip_social/run.mpy",
+   "size": 22497
+  },
+  {
+   "path": "picoware/apps/flip_social/settings.mpy",
+   "size": 1286
+  },
+  {
+   "path": "picoware/apps/flip_social/username.mpy",
+   "size": 1049
+  },
+  {
+   "path": "picoware/apps/games/2048.mpy",
+   "size": 4029
+  },
+  {
+   "path": "picoware/apps/games/Breakout.mpy",
+   "size": 3176
+  },
+  {
+   "path": "picoware/apps/games/Flappy Bird.mpy",
+   "size": 4997
+  },
+  {
+   "path": "picoware/apps/games/FlipWorld.mpy",
+   "size": 581
+  },
+  {
+   "path": "picoware/apps/games/Free Roam.mpy",
+   "size": 561
+  },
+  {
+   "path": "picoware/apps/games/Maze Runner.mpy",
+   "size": 2231
+  },
+  {
+   "path": "picoware/apps/games/Minesweeper.mpy",
+   "size": 2467
+  },
+  {
+   "path": "picoware/apps/games/Pong.mpy",
+   "size": 2142
+  },
+  {
+   "path": "picoware/apps/games/Snake.mpy",
+   "size": 2265
+  },
+  {
+   "path": "picoware/apps/games/Soduko.mpy",
+   "size": 4623
+  },
+  {
+   "path": "picoware/apps/games/Space Invaders.mpy",
+   "size": 2879
+  },
+  {
+   "path": "picoware/apps/games/Tetris.mpy",
+   "size": 3982
+  },
+  {
+   "path": "picoware/apps/games/Tower Defense.mpy",
+   "size": 4609
+  },
+  {
+   "path": "picoware/apps/games/example.mpy",
+   "size": 2130
+  },
+  {
+   "path": "picoware/apps/games/flip_world/__init__.py",
+   "size": 0
+  },
+  {
+   "path": "picoware/apps/games/flip_world/assets.mpy",
+   "size": 12639
+  },
+  {
+   "path": "picoware/apps/games/flip_world/general.mpy",
+   "size": 1476
+  },
+  {
+   "path": "picoware/apps/games/flip_world/player.mpy",
+   "size": 15067
+  },
+  {
+   "path": "picoware/apps/games/flip_world/run.mpy",
+   "size": 14004
+  },
+  {
+   "path": "picoware/apps/games/flip_world/sprite.mpy",
+   "size": 4013
+  },
+  {
+   "path": "picoware/apps/games/free_roam/__init__.py",
+   "size": 0
+  },
+  {
+   "path": "picoware/apps/games/free_roam/dynamic_map.mpy",
+   "size": 2039
+  },
+  {
+   "path": "picoware/apps/games/free_roam/game.mpy",
+   "size": 2609
+  },
+  {
+   "path": "picoware/apps/games/free_roam/maps.mpy",
+   "size": 1137
+  },
+  {
+   "path": "picoware/apps/games/free_roam/player.mpy",
+   "size": 15032
+  },
+  {
+   "path": "picoware/apps/games/free_roam/sprite.mpy",
+   "size": 1015
+  },
+  {
+   "path": "picoware/apps/games/game_of_life.mpy",
+   "size": 1610
+  },
+  {
+   "path": "picoware/apps/hello_color.mpy",
+   "size": 736
+  },
+  {
+   "path": "picoware/apps/keyboard-simple.mpy",
+   "size": 416
+  },
+  {
+   "path": "picoware/apps/loading-simple.mpy",
+   "size": 379
+  },
+  {
+   "path": "picoware/apps/menu-simple.mpy",
+   "size": 711
+  },
+  {
+   "path": "picoware/apps/random-object.mpy",
+   "size": 769
+  },
+  {
+   "path": "picoware/apps/screensavers/Bubble Universe.mpy",
+   "size": 2608
+  },
+  {
+   "path": "picoware/apps/screensavers/Clock.mpy",
+   "size": 1433
+  },
+  {
+   "path": "picoware/apps/screensavers/Cube.mpy",
+   "size": 1962
+  },
+  {
+   "path": "picoware/apps/screensavers/DVI Bounce.mpy",
+   "size": 9745
+  },
+  {
+   "path": "picoware/apps/screensavers/Fire Effect.mpy",
+   "size": 1200
+  },
+  {
+   "path": "picoware/apps/screensavers/Matrix Rain.mpy",
+   "size": 1495
+  },
+  {
+   "path": "picoware/apps/screensavers/Patterns.mpy",
+   "size": 2368
+  },
+  {
+   "path": "picoware/apps/screensavers/PicoFlower.mpy",
+   "size": 2049
+  },
+  {
+   "path": "picoware/apps/screensavers/Plasma Wave.mpy",
+   "size": 1000
+  },
+  {
+   "path": "picoware/apps/screensavers/Yin-Yang.mpy",
+   "size": 2877
+  },
+  {
+   "path": "picoware/apps/storage-simple.mpy",
+   "size": 422
+  },
+  {
+   "path": "picoware/apps/textbox-simple.mpy",
+   "size": 637
+  },
+  {
+   "path": "pico2-apps/PicoMite_PICO2_V6.00.03_PicoCalc.uf2",
+   "size": 1626624
+  },
+  {
+   "path": "pico2-apps/picocalc_micropython_withfilesystem_pico2.uf2",
+   "size": 7087104
+  }
+ ]
+}

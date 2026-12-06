@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PicoCalc Emulator</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect x=%272%27 y=%271%27 width=%2712%27 height=%2714%27 rx=%272%27 fill=%27%233a3f42%27/%3E%3Crect x=%274%27 y=%273%27 width=%278%27 height=%276%27 fill=%27%23000%27/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main class="app">
+      <section class="stage">
+        <div class="device" id="device">
+          <canvas id="lcd" width="320" height="320"></canvas>
+          <span class="led" id="led" title="Power LED / GP25"></span>
+          <button type="button" class="power-btn" id="power" title="Power button (KEY_POWER)" aria-label="power"></button>
+          <div class="keyboard" id="keyboard"></div>
+          <div class="vol-wheel" id="vol-wheel" role="slider" aria-label="Volume" aria-valuemin="0" aria-valuemax="100" title="Volume: drag up/down or scroll"></div>
+          <div class="vol-osd" id="vol-osd" hidden><span class="vol-icon">🔊</span><span class="vol-bar"><span id="vol-fill"></span></span><span id="vol-pct"></span></div>
+        </div>
+      </section>
+
+      <aside class="panel">
+        <header class="panel-head">
+          <h1>PicoCalc Emulator</h1>
+          <div class="stats" id="stats">stopped</div>
+        </header>
+
+        <div class="controls">
+          <label>
+            Core module
+            <select id="module"></select>
+          </label>
+          <label class="file-btn">
+            Load firmware (.uf2 / .bin)
+            <input type="file" id="firmware-file" accept=".uf2,.bin" hidden />
+          </label>
+          <button type="button" id="erase-flash" title="Forget the saved flash and boot the default firmware">Erase flash</button>
+          <button type="button" id="reset">Reset</button>
+          <button type="button" id="pause">Pause</button>
+          <button type="button" id="audio">🔊 Click to start sound</button>
+          <button type="button" id="fullscreen" title="Fullscreen with keyboard lock: system shortcuts such as Ctrl+Esc and Alt+Tab go to the PicoCalc (hold Esc to leave)">⛶ Fullscreen</button>
+        </div>
+
+        <div class="fw-line">Firmware: <span id="fw-name">—</span></div>
+
+        <div class="controls">
+          <label>
+            Battery <output id="bat-out">85%</output>
+            <input type="range" id="battery" min="0" max="100" value="85" />
+          </label>
+          <label class="check"><input type="checkbox" id="charging" /> USB charging</label>
+        </div>
+
+        <section class="card" id="card">
+          <div class="card-head">
+            <strong>SD card</strong> <span class="sd-led" id="sd-led" title="SD activity"></span>
+            <span class="card-info" id="card-info">opening…</span>
+          </div>
+          <div class="card-path" id="card-path"></div>
+          <ul class="card-list" id="card-list"></ul>
+          <div class="card-actions">
+            <label class="file-btn">
+              Upload…
+              <input type="file" id="card-upload" multiple hidden />
+            </label>
+            <label>to <select id="card-folder"></select></label>
+            <button type="button" id="card-mkdir">New folder</button>
+            <button type="button" id="card-recv">Receive from PC</button>
+          </div>
+          <div class="card-actions">
+            <label class="file-btn" title="Copy a PC folder with all its subfolders into the card folder shown above">
+              Upload folder…
+              <input type="file" id="card-upload-dir" webkitdirectory multiple hidden />
+            </label>
+            <button type="button" id="card-sync" title="Pick a PC folder; it is copied into the card folder shown above, and can be re-synced later (new and changed files only)">Sync PC folder…</button>
+            <button type="button" id="card-sync-again" hidden></button>
+            <button type="button" id="card-sync-forget" title="Stop syncing this PC folder" hidden>✕</button>
+          </div>
+          <div class="recv" id="recv" hidden></div>
+          <details class="card-more">
+            <summary>Card image</summary>
+            <div class="card-actions">
+              <button type="button" id="card-export">Export .img</button>
+              <label class="file-btn">
+                Import .img
+                <input type="file" id="card-import" accept=".img,.bin,.raw" hidden />
+              </label>
+              <button type="button" id="card-format">Format + restore stock files</button>
+            </div>
+          </details>
+          <div class="card-status" id="card-status"></div>
+        </section>
+
+        <section class="term">
+          <div class="term-head">UART0 · 115200 <button type="button" id="term-clear">clear</button></div>
+          <pre id="term"></pre>
+          <input id="term-in" placeholder="type to send to UART0, Enter = CR" autocomplete="off" />
+        </section>
+
+        <p class="hint">
+          The PC keyboard types on the PicoCalc: Shift / Ctrl / Alt, F1–F10, arrows, Home/End/PgUp/PgDn/Ins, Esc.
+          Windows keeps Ctrl+Esc for the Start menu: press Ctrl+` instead (` is the key under Esc), or use
+          Fullscreen, which passes system shortcuts through. On screen, modifier keys latch until the next key.
+          Drop files or whole folders on the device to copy them to the SD card; loose firmware (.uf2) goes to
+          pico1-apps/ or pico2-apps/ and can be flashed from the list.
+        </p>
+      </aside>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

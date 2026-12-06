@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.base.json",
+  "include": ["packages/rp-core/src", "packages/board/src", "packages/esp32p4/src", "packages/storage/src", "packages/web/src"]
+}

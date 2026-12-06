@@ -1,0 +1,458 @@
+:root {
+  --body: #3a3f42;
+  --body-dark: #2b2f31;
+  --key: #2a2d2f;
+  --key-top: #34383a;
+  --legend: #f2f2f2;
+  --shift: #5fd16b;
+  --alt: #f2c94c;
+  --kbd-glow: 0.12;
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: radial-gradient(circle at 30% 20%, #23272b, #111315 70%);
+  color: #ddd;
+}
+
+.app {
+  display: flex;
+  gap: 28px;
+  padding: 24px;
+  align-items: flex-start;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
+/* ---- Device ------------------------------------------------------------------------------- */
+
+/* The device is the product photo; the LCD, LED and key hotspots are positioned over it in %. */
+.device {
+  position: relative;
+  width: min(520px, 94vw, calc((100vh - 48px) * 955 / 1580));
+  aspect-ratio: 955 / 1580;
+  background: url('/picocalc.webp') center / 100% 100% no-repeat;
+  filter: drop-shadow(0 20px 40px rgba(0, 0, 0, 0.6));
+  outline: none;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+/* Fullscreen: only the device, as large as the screen allows. */
+body.fullscreen {
+  background: #000;
+}
+body.fullscreen .app {
+  height: 100vh;
+  padding: 12px;
+  align-items: center;
+}
+body.fullscreen .panel {
+  display: none;
+}
+body.fullscreen .device {
+  width: min(94vw, calc((100vh - 24px) * 955 / 1580));
+}
+
+/* Glow follows the photo's outline (box-shadow would trace its transparent margin). */
+.device:focus-visible {
+  filter: drop-shadow(0 0 3px #5fd16baa) drop-shadow(0 20px 40px rgba(0, 0, 0, 0.6));
+}
+
+#lcd {
+  position: absolute;
+  background: #000;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.device.off #lcd {
+  filter: brightness(0);
+}
+
+.device.bat-flash #lcd {
+  box-shadow: 0 0 14px #5fd16b;
+}
+
+.led {
+  position: absolute;
+  border-radius: 50%;
+  background: #12301a;
+}
+.led.on {
+  background: #3dff6a;
+  box-shadow: 0 0 6px #3dff6a;
+}
+.led.blink {
+  background: #9dffb0;
+  box-shadow: 0 0 10px #3dff6a;
+}
+
+.power-btn {
+  position: absolute;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+}
+.power-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.power-btn:active {
+  background: rgba(0, 0, 0, 0.25);
+}
+
+/* Volume thumbwheel: drag vertically. Ridges scroll with the level so the wheel appears to turn. */
+.vol-wheel {
+  position: absolute;
+  z-index: 1;
+  border-radius: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  background: repeating-linear-gradient(
+      180deg,
+      transparent 0 3px,
+      rgba(0, 0, 0, 0.28) 3px 4px
+    )
+    0 var(--roll, 0%) / 100% 8px;
+  -webkit-mask: linear-gradient(90deg, transparent 0 35%, #000 35% 70%, transparent 70%);
+  mask: linear-gradient(90deg, transparent 0 35%, #000 35% 70%, transparent 70%);
+}
+.vol-wheel:hover,
+.vol-wheel.dragging {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.vol-osd {
+  position: absolute;
+  z-index: 2;
+  left: 18%;
+  top: 11%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(20, 22, 24, 0.85);
+  color: #eee;
+  font: 600 12px/1 system-ui, sans-serif;
+  pointer-events: none;
+}
+.vol-osd[hidden] {
+  display: none;
+}
+.vol-bar {
+  width: 90px;
+  height: 6px;
+  border-radius: 3px;
+  background: #3a3f42;
+  overflow: hidden;
+}
+#vol-fill {
+  display: block;
+  height: 100%;
+  background: var(--shift);
+}
+#vol-pct {
+  min-width: 3ch;
+  text-align: right;
+}
+
+/* ---- Key hotspots ---------------------------------------------------------------------------- */
+
+.keyboard {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.key {
+  position: absolute;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.key:hover {
+  background: rgba(255, 255, 255, calc(0.05 + var(--kbd-glow) * 0.05));
+}
+.key.down {
+  background: rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.6);
+}
+.key.latched {
+  box-shadow: inset 0 0 0 2px var(--shift);
+  background: rgba(95, 209, 107, 0.12);
+}
+.key.mod.alt.latched {
+  box-shadow: inset 0 0 0 2px var(--alt);
+  background: rgba(242, 201, 76, 0.12);
+}
+.dkey {
+  border-radius: 0;
+}
+.dkey.down {
+  box-shadow: none;
+}
+
+/* ---- Side panel ------------------------------------------------------------------------- */
+
+.panel {
+  width: 460px;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.panel-head h1 {
+  margin: 0 0 4px;
+  font-size: 20px;
+}
+
+.stats {
+  font: 12px ui-monospace, Consolas, monospace;
+  color: #8fa;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #aaa;
+}
+.controls label.check {
+  flex-direction: row;
+  align-items: center;
+}
+
+button,
+select,
+.file-btn {
+  font: inherit;
+  font-size: 13px;
+  color: #eee;
+  background: #2c3134;
+  border: 1px solid #454b4f;
+  border-radius: 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.controls label.file-btn {
+  color: #eee;
+  font-size: 13px;
+  display: inline-block;
+}
+button:hover,
+.file-btn:hover {
+  background: #363c40;
+}
+
+.term {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #333;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0c0e0f;
+}
+.term-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: #999;
+  background: #181b1d;
+}
+.term-head button {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+#term {
+  margin: 0;
+  height: 300px;
+  overflow: auto;
+  padding: 8px;
+  font: 12px/1.35 ui-monospace, Consolas, monospace;
+  color: #cfe;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+#term-in {
+  border: none;
+  border-top: 1px solid #333;
+  background: #111416;
+  color: #eee;
+  padding: 6px 8px;
+  font: 12px ui-monospace, Consolas, monospace;
+  outline: none;
+}
+
+.hint {
+  font-size: 12px;
+  color: #888;
+  margin: 0;
+}
+
+.fw-line {
+  font-size: 12px;
+  color: #aaa;
+}
+#fw-name {
+  color: #eee;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+/* ---- SD card panel ------------------------------------------------------------------------ */
+
+.card {
+  border: 1px solid #333;
+  border-radius: 8px;
+  background: #121516;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.card.drop-over,
+.device.drop-over {
+  outline: 2px dashed #7af;
+  outline-offset: 4px;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.card-info {
+  margin-left: auto;
+  font-size: 11px;
+  color: #999;
+}
+.sd-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #333;
+}
+.sd-led.read {
+  background: #5fd16b;
+  box-shadow: 0 0 5px #5fd16b;
+}
+.sd-led.write {
+  background: #f2a54c;
+  box-shadow: 0 0 5px #f2a54c;
+}
+.card-path {
+  font: 12px ui-monospace, Consolas, monospace;
+}
+.card-path a {
+  color: #9cf;
+  text-decoration: none;
+}
+.card-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow: auto;
+  border-top: 1px solid #262a2c;
+}
+.card-list li {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+  padding: 3px 4px;
+  border-bottom: 1px solid #1f2325;
+  font-size: 12px;
+}
+.card-list li.dir {
+  cursor: pointer;
+}
+.card-list li:hover {
+  background: #1a1e20;
+}
+.card-list .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card-list small {
+  color: #888;
+}
+.card-list .actions {
+  display: flex;
+  gap: 3px;
+}
+.card-list .actions button {
+  padding: 1px 6px;
+  font-size: 11px;
+}
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: #aaa;
+}
+.card-actions button,
+.card-actions select,
+.card-actions .file-btn {
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.card-more summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #999;
+  margin-bottom: 6px;
+}
+.card-status {
+  min-height: 1em;
+  font-size: 12px;
+  color: #9cf;
+}
+.recv {
+  border: 1px solid #2f4a5f;
+  background: #14202a;
+  border-radius: 6px;
+  padding: 8px;
+}
+.recv-code {
+  font: 600 26px/1.1 ui-monospace, Consolas, monospace;
+  letter-spacing: 0.2em;
+  color: #fff;
+}
+.recv a {
+  color: #9cf;
+}
+.recv-status {
+  font-size: 12px;
+  color: #cde;
+  margin-top: 4px;
+}
