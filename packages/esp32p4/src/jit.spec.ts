@@ -35,7 +35,7 @@ describe('RvJit', () => {
       [0x08, J(1, 0x20)], //           loop: jal ra, sub
       [0x0c, I(0x13, 0, 6, 6, -1)], //  addi x6, x6, -1
       [0x10, B(1, 6, 0, -8)], //        bne x6, x0, loop
-      [0x14, I(0x73, 2, 0, 0, 0x340)], // done: csrr x0, mscratch (left to the interpreter: ends traces)
+      [0x14, I(0x73, 2, 0, 0, 0xb00)], // done: csrr x0, mcycle (left to the interpreter: ends traces)
       [0x28, (6 << 20) | (5 << 15) | (5 << 7) | 0x33], // sub: add x5, x5, x6
       [0x2c, I(0x13, 7, 7, 5, 1)], //   andi x7, x5, 1
       [0x30, B(0, 7, 0, 8)], //         beq x7, x0, even

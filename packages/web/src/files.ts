@@ -148,6 +148,8 @@ export function createCardUi(send: Send, log: (text: string) => void) {
     } else {
       const ext = extOf(e.name);
       if (ext === 'uf2' || ext === 'bin') {
+        li.dataset.fw = path;
+        li.classList.toggle('running', isRunning(path));
         actions.append(button('Flash', 'Write into the core module flash and reset', () => flash(path)));
       }
       actions.append(button('⬇', 'Download', () => download(path, e.size)));
@@ -160,13 +162,39 @@ export function createCardUi(send: Send, log: (text: string) => void) {
     return li;
   }
 
+  // ---- Running firmware ------------------------------------------------------------------
+  // The worker reports only the running image's file name, so the card path it was flashed from is
+  // remembered per module (across reloads too); without one, any image with that name is marked.
+  const FW_PATH_KEY = 'picocalc.fwpath.';
+  let runningName = '';
+  let runningPath: string | null = null;
+  let flashingPath: string | null = null;
+  const baseName = (p: string) => p.split('/').pop()!;
+  function isRunning(path: string) {
+    return runningPath ? path === runningPath : !!runningName && baseName(path) === runningName;
+  }
+  function onBooted(module: string, firmware: string) {
+    if (flashingPath && baseName(flashingPath) === firmware) {
+      localStorage.setItem(FW_PATH_KEY + module, flashingPath);
+    }
+    flashingPath = null;
+    const saved = localStorage.getItem(FW_PATH_KEY + module);
+    runningName = firmware;
+    runningPath = saved && baseName(saved) === firmware ? saved : null;
+    for (const li of listEl.querySelectorAll<HTMLElement>('li[data-fw]')) {
+      li.classList.toggle('running', isRunning(li.dataset.fw!));
+    }
+  }
+
   // ---- Actions ---------------------------------------------------------------------------
   async function flash(path: string) {
+    flashingPath = path;
     setStatus(`Flashing ${path}…`);
     try {
       const name = await fs<string>({ op: 'flash', path });
       setStatus(`Flashed ${name}; the module was reset.`);
     } catch (e) {
+      flashingPath = null;
       setStatus(`Flash failed: ${(e as Error).message}`);
     }
   }
@@ -248,6 +276,33 @@ export function createCardUi(send: Send, log: (text: string) => void) {
     refresh();
   }
 
+  // "Upload…" opens a small menu: a browser picker takes either files or one folder, never both.
+  const uploadBtn = $<HTMLButtonElement>('card-upload-btn');
+  const uploadPop = $<HTMLElement>('card-upload-pop');
+  function showUploadMenu(open: boolean) {
+    uploadPop.hidden = !open;
+    uploadBtn.setAttribute('aria-expanded', String(open));
+  }
+  uploadBtn.addEventListener('click', () => showUploadMenu(uploadPop.hidden));
+  $<HTMLButtonElement>('card-upload-files').addEventListener('click', () => {
+    showUploadMenu(false);
+    uploadIn.click();
+  });
+  $<HTMLButtonElement>('card-upload-folder').addEventListener('click', () => {
+    showUploadMenu(false);
+    $<HTMLInputElement>('card-upload-dir').click();
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!uploadPop.hidden && !(e.target as Element).closest('.upload-menu')) showUploadMenu(false);
+  });
+  uploadPop.parentElement!.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !uploadPop.hidden) {
+      e.stopPropagation();
+      showUploadMenu(false);
+      uploadBtn.focus();
+    }
+  });
+
   uploadIn.addEventListener('change', () => {
     const files = [...(uploadIn.files ?? [])];
     uploadIn.value = '';
@@ -301,7 +356,7 @@ export function createCardUi(send: Send, log: (text: string) => void) {
     }
     const parts = [`${ok} file${ok === 1 ? '' : 's'} copied`];
     if (skipped) parts.push(`${skipped} unchanged`);
-    if (failed) parts.push(`${failed} failed (see the terminal)`);
+    if (failed) parts.push(`${failed} failed (see the emulator log)`);
     setStatus(`${label}: ${parts.join(', ')} → SD:/${base}`);
     refresh();
   }
@@ -346,7 +401,7 @@ export function createCardUi(send: Send, log: (text: string) => void) {
   const canPickDir = 'showDirectoryPicker' in window;
   if (!canPickDir) {
     syncBtn.disabled = true;
-    syncBtn.title = 'Needs Chrome or Edge (File System Access API); use "Upload folder…" instead';
+    syncBtn.title = 'Needs Chrome or Edge (File System Access API); use "Upload… → Folder…" instead';
   }
   function showSynced(progress?: string) {
     syncAgain.hidden = syncForget.hidden = autoLabel.hidden = !synced;
@@ -634,7 +689,7 @@ export function createCardUi(send: Send, log: (text: string) => void) {
       if (delCard) parts.push(`${delCard} deleted on card`);
       if (delPc) parts.push(`${delPc} deleted on PC`);
       parts.push(`${same} unchanged`);
-      if (failed) parts.push(`${failed} failed (see the terminal)`);
+      if (failed) parts.push(`${failed} failed (see the emulator log)`);
       link.last = { at: Date.now(), auto, summary: parts.join(', ') };
       setStatus(syncResultText(link));
     } catch (e) {
@@ -1016,6 +1071,9 @@ export function createCardUi(send: Send, log: (text: string) => void) {
           refresh();
         }
         return true;
+      case 'booted':
+        onBooted(msg.module, msg.firmware);
+        return false; // main.ts shows it too
       case 'sd-activity':
         if (msg.write) lastGuestWrite = performance.now();
         sdLed.classList.add(msg.write ? 'write' : 'read');

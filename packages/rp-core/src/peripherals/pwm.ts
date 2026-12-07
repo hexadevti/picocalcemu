@@ -160,6 +160,7 @@ class PWMChannel {
       case CHn_CC:
         this.cc = value;
         this.ccUpdated = true;
+        this.pwm.ccListener?.(this.index);
         break;
       case CHn_TOP:
         this.top = value & 0xffff;
@@ -300,6 +301,8 @@ export class RPPWM extends BasePeripheral implements Peripheral {
 
   gpioValue = 0;
   gpioDirection = 0;
+  /** Called after any slice's CC register is written (audio uses it to average the duty). */
+  ccListener: ((slice: number) => void) | null = null;
 
   constructor(
     rp2040: RP2040,

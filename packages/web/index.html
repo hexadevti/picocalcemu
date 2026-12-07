@@ -2,7 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#111315" />
     <title>PicoCalc Emulator</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect x=%272%27 y=%271%27 width=%2712%27 height=%2714%27 rx=%272%27 fill=%27%233a3f42%27/%3E%3Crect x=%274%27 y=%273%27 width=%278%27 height=%276%27 fill=%27%23000%27/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/src/style.css" />
@@ -20,10 +21,12 @@
         </div>
       </section>
 
-      <aside class="panel">
+      <aside class="panel" id="panel">
         <header class="panel-head">
           <h1>PicoCalc Emulator</h1>
           <div class="stats" id="stats">stopped</div>
+          <button type="button" id="help-btn" title="How to use the emulator">? Help</button>
+          <button type="button" class="panel-close" id="panel-close" aria-label="Close options">✕</button>
         </header>
 
         <div class="controls">
@@ -31,15 +34,13 @@
             Core module
             <select id="module"></select>
           </label>
-          <label class="file-btn">
-            Load firmware (.uf2 / .bin)
-            <input type="file" id="firmware-file" accept=".uf2,.bin" hidden />
-          </label>
-          <button type="button" id="erase-flash" title="Forget the saved flash and boot the default firmware">Erase flash</button>
-          <button type="button" id="reset">Reset</button>
-          <button type="button" id="pause">Pause</button>
-          <button type="button" id="audio">🔊 Click to start sound</button>
-          <button type="button" id="fullscreen" title="Fullscreen with keyboard lock: system shortcuts such as Ctrl+Esc and Alt+Tab go to the PicoCalc (hold Esc to leave)">⛶ Fullscreen</button>
+          <div class="controls controls-row">
+            <button type="button" id="erase-flash" title="Forget the saved flash and boot the default firmware">Erase flash</button>
+            <button type="button" id="reset">Reset</button>
+            <button type="button" id="pause">Pause</button>
+            <button type="button" id="audio">🔊 Mute</button>
+            <button type="button" id="fullscreen" title="Fullscreen with keyboard lock: system shortcuts such as Ctrl+Esc and Alt+Tab go to the PicoCalc (hold Esc to leave)">⛶ Fullscreen</button>
+          </div>
         </div>
 
         <div class="fw-line">Firmware: <span id="fw-name">—</span></div>
@@ -60,18 +61,20 @@
           <div class="card-path" id="card-path"></div>
           <ul class="card-list" id="card-list"></ul>
           <div class="card-actions">
-            <label class="file-btn" title="Copy files into the card folder shown above">
-              Upload…
+            <span class="upload-menu">
+              <button type="button" id="card-upload-btn" aria-haspopup="menu" aria-expanded="false"
+                title="Copy files, or a PC folder with all its subfolders, into the card folder shown above">Upload… ▾</button>
+              <span class="upload-pop" id="card-upload-pop" role="menu" hidden>
+                <button type="button" role="menuitem" id="card-upload-files">Files…</button>
+                <button type="button" role="menuitem" id="card-upload-folder">Folder…</button>
+              </span>
               <input type="file" id="card-upload" multiple hidden />
-            </label>
+              <input type="file" id="card-upload-dir" webkitdirectory multiple hidden />
+            </span>
             <button type="button" id="card-mkdir">New folder</button>
             <button type="button" id="card-recv">Receive from PC</button>
           </div>
           <div class="card-actions">
-            <label class="file-btn" title="Copy a PC folder with all its subfolders into the card folder shown above">
-              Upload folder…
-              <input type="file" id="card-upload-dir" webkitdirectory multiple hidden />
-            </label>
             <button type="button" id="card-sync" title="Link a PC folder with the card folder open above and sync both ways: missing files are copied to the other side, changed files replace the older copy. Needs Chrome or Edge.">Sync PC folder…</button>
             <button type="button" id="card-sync-again" hidden></button>
             <label id="card-sync-auto-label" title="Sync by itself whenever files change on the PC or on the card (checked every 3 s)" hidden>
@@ -94,21 +97,83 @@
           <div class="card-status" id="card-status"></div>
         </section>
 
-        <section class="term">
-          <div class="term-head">UART0 · 115200 <button type="button" id="term-clear">clear</button></div>
-          <pre id="term"></pre>
+        <details class="term">
+          <summary class="term-head">PicoCalc · UART0 · 115200 <button type="button" id="term-clear">clear</button></summary>
+          <pre id="term" class="log"></pre>
           <input id="term-in" placeholder="type to send to UART0, Enter = CR" autocomplete="off" />
-        </section>
+        </details>
 
-        <p class="hint">
-          The PC keyboard types on the PicoCalc: Shift / Ctrl / Alt, F1–F10, arrows, Home/End/PgUp/PgDn/Ins, Esc.
-          Windows keeps Ctrl+Esc for the Start menu: press Ctrl+` instead (` is the key under Esc), or use
-          Fullscreen, which passes system shortcuts through. On screen, modifier keys latch until the next key.
-          Drop files or whole folders on the device to copy them to the SD card; loose firmware (.uf2) goes to
-          pico1-apps/ or pico2-apps/ and can be flashed from the list.
-        </p>
+        <details class="term">
+          <summary class="term-head">Emulator log <button type="button" id="emu-log-clear">clear</button></summary>
+          <pre id="emu-log" class="log"></pre>
+        </details>
+
       </aside>
     </main>
+
+    <!-- Small screens only: the side panel becomes a sheet opened by this button. -->
+    <button type="button" class="options-btn" id="options-btn" aria-controls="panel" aria-expanded="false">☰ Options</button>
+
+    <dialog class="help" id="help">
+      <div class="help-head">
+        <h2>Help</h2>
+        <button type="button" id="help-close" aria-label="Close help">✕</button>
+      </div>
+
+      <h3>Keyboard</h3>
+      <ul>
+        <li>Your PC keyboard types on the PicoCalc: letters, Shift / Ctrl / Alt, F1–F10, arrows,
+          Home / End / PgUp / PgDn / Ins and Esc.</li>
+        <li>Windows takes <kbd>Ctrl</kbd>+<kbd>Esc</kbd> for the Start menu: press <kbd>Ctrl</kbd>+<kbd>`</kbd>
+          instead (<kbd>`</kbd> is the key under Esc).</li>
+        <li><b>Fullscreen</b> passes system shortcuts (Ctrl+Esc, Alt+Tab, the Windows key) to the PicoCalc.
+          Hold <kbd>Esc</kbd> to leave it.</li>
+        <li>You can also click the keys on the device. Modifier keys (Shift, Ctrl, Alt) stay pressed until the next key.</li>
+      </ul>
+
+      <h3>Device</h3>
+      <ul>
+        <li><b>Power</b>: the button at the device's top-right corner.</li>
+        <li><b>Volume</b>: the wheel on the device's left edge. Drag it up or down, or scroll over it.
+          <b>Mute</b> turns sound off altogether.</li>
+        <li>Browsers only allow sound after you interact with the page: it starts with your first click or key press.</li>
+        <li><b>Battery</b> and <b>USB charging</b> set what the firmware reads as the battery state.</li>
+      </ul>
+
+      <h3>Core module and firmware</h3>
+      <ul>
+        <li><b>Core module</b> picks the board in the PicoCalc: Pico (RP2040), Pico 2 / Pico LiPo 2 (RP2350) or ESP32-P4.</li>
+        <li>Each module keeps its own flash in the browser, so what you flash and what the firmware saves
+          survive a reload. <b>Erase flash</b> forgets it and boots the default firmware.</li>
+        <li>To run other firmware, put the <code>.uf2</code> (or ESP32-P4 <code>.bin</code>) on the SD card and
+          press <b>Flash</b> next to it. The running image is highlighted in green.</li>
+        <li><b>Reset</b> restarts the module. <b>Pause</b> stops the emulation until you resume it.</li>
+      </ul>
+
+      <h3>SD card</h3>
+      <ul>
+        <li>The card is kept in the browser between visits.</li>
+        <li>Drop files or whole folders on the device or the card panel, or use <b>Upload…</b>, to copy them
+          into the card folder that is open in the list. Folders keep their subfolders.</li>
+        <li><b>Receive from PC</b> shows a code: open <code>send.html</code> on another computer and enter it to
+          send files over the network. These files are sorted by type: <code>.uf2</code> to
+          <code>pico1-apps/</code> or <code>pico2-apps/</code>, ESP32-P4 images to <code>esp32p4-apps/</code>,
+          <code>.nes</code> to <code>nes/</code>, <code>.mp3</code> / <code>.wav</code> to <code>music/</code>,
+          <code>.fnt</code> to <code>fonts/</code>, and programs (<code>.bas</code>, <code>.py</code>,
+          <code>.lua</code>) to the card root.</li>
+        <li><b>Sync PC folder…</b> links a folder on your PC with the card folder that is open and copies
+          new and changed files both ways (Chrome or Edge only).</li>
+        <li><b>Card image</b> exports or imports the whole card as an <code>.img</code>, or formats it and
+          restores the stock files.</li>
+      </ul>
+
+      <h3>Logs</h3>
+      <ul>
+        <li><b>PicoCalc · UART0</b> shows what the firmware prints on its serial port. Type in the box below it
+          to send text; Enter sends a carriage return.</li>
+        <li><b>Emulator log</b> shows messages from the emulator itself, such as SD card copy errors and crashes.</li>
+      </ul>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

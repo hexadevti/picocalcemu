@@ -3,11 +3,9 @@ import {
   LCD_HEIGHT,
   LCD_WIDTH,
   getModule,
-  isEspImage,
   MODULES,
   PC_CODE_TO_COMBO,
   PC_CODE_TO_KEY,
-  uf2Chip,
   type ModuleId,
 } from '@picocalc/board';
 import type { FromWorker, ToWorker } from './protocol';
@@ -25,6 +23,7 @@ const led = $<HTMLSpanElement>('led');
 const stats = $<HTMLDivElement>('stats');
 const term = $<HTMLPreElement>('term');
 const termIn = $<HTMLInputElement>('term-in');
+const emuLog = $<HTMLPreElement>('emu-log');
 const moduleSel = $<HTMLSelectElement>('module');
 
 buildKeyboard(keyboardEl);
@@ -80,7 +79,7 @@ async function boot(fresh = false) {
   try {
     firmware = await loadDefaultFirmware(name);
   } catch (e) {
-    termWrite(`\r\n[emulator] could not load the default firmware: ${(e as Error).message}\r\n`);
+    logWrite(`[emulator] could not load the default firmware: ${(e as Error).message}\n`);
     return;
   }
   if (module !== currentModule) return; // switched again while loading
@@ -98,27 +97,6 @@ function selectModule(id: ModuleId) {
 moduleSel.addEventListener('change', () => {
   selectModule(moduleSel.value as ModuleId);
   void boot();
-});
-
-/** Called with the next module the worker reports as booted. */
-let onBooted: ((module: ModuleId) => void) | null = null;
-
-$<HTMLInputElement>('firmware-file').addEventListener('change', async (e) => {
-  const file = (e.target as HTMLInputElement).files?.[0];
-  if (!file) return;
-  const buf = await file.arrayBuffer();
-  const chip = isEspImage(new Uint8Array(buf)) ? 'esp32p4' : uf2Chip(new Uint8Array(buf));
-  if (chip && chip !== chipFamily(currentModule)) {
-    // Wrong core module for this image: swap in a matching one first, as on a real PicoCalc.
-    const target: ModuleId = chip === 'esp32p4' ? 'esp32p4' : chip === 'rp2350' ? 'pico2' : 'pico';
-    termWrite(`\r\n[emulator] ${file.name} is an ${chip.toUpperCase()} image: switching to the ${getModule(target).name}.\r\n`);
-    selectModule(target);
-    const booted = new Promise<ModuleId>((resolve) => (onBooted = resolve));
-    await boot();
-    await booted;
-  }
-  term.textContent = '';
-  send({ t: 'flash', image: buf, name: file.name }, [buf]);
 });
 
 $<HTMLButtonElement>('erase-flash').addEventListener('click', () => {
@@ -213,8 +191,8 @@ const audioBtn = $<HTMLButtonElement>('audio');
 const SOUND_KEY = 'picocalc.sound';
 let soundOn = localStorage.getItem(SOUND_KEY) !== 'off';
 let audioStarting: Promise<void> | null = null;
-function showSound(waiting = false) {
-  audioBtn.textContent = !soundOn ? '🔇 Unmute' : waiting ? '🔊 Click to start sound' : '🔊 Mute';
+function showSound() {
+  audioBtn.textContent = soundOn ? '🔊 Mute' : '🔇 Unmute';
   audioBtn.title = soundOn ? 'Sound is on (volume: the wheel on the device\'s left edge)' : 'Sound is muted';
 }
 async function startAudio() {
@@ -237,7 +215,7 @@ async function startAudio() {
 async function setSound(on: boolean) {
   soundOn = on;
   localStorage.setItem(SOUND_KEY, on ? 'on' : 'off');
-  showSound(on && audioCtx?.state !== 'running');
+  showSound();
   if (on) {
     await startAudio();
   } else {
@@ -245,26 +223,30 @@ async function setSound(on: boolean) {
     await audioCtx?.suspend();
   }
 }
-audioBtn.addEventListener('click', () => {
-  // "Click to start sound" starts it; otherwise the button mutes / unmutes.
-  if (soundOn && audioCtx?.state !== 'running') void startAudio();
-  else void setSound(!soundOn);
-});
+audioBtn.addEventListener('click', () => void setSound(!soundOn));
 const firstGesture = (e: Event) => {
   if (e.target === audioBtn) return;
   if (soundOn && audioCtx?.state !== 'running') void startAudio();
 };
 for (const ev of ['pointerdown', 'keydown'] as const) window.addEventListener(ev, firstGesture, { capture: true });
-showSound(soundOn);
+showSound();
 
 // ---- Terminal ----------------------------------------------------------------------------
 
 const decoder = new TextDecoder();
+function appendTo(pre: HTMLPreElement, text: string) {
+  const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+  pre.textContent += text.replace(/\r\n?/g, '\n');
+  if (pre.textContent!.length > 200_000) pre.textContent = pre.textContent!.slice(-150_000);
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
+}
+/** Output of the emulated PicoCalc (UART0). */
 function termWrite(text: string) {
-  const atBottom = term.scrollTop + term.clientHeight >= term.scrollHeight - 4;
-  term.textContent += text.replace(/\r\n?/g, '\n');
-  if (term.textContent!.length > 200_000) term.textContent = term.textContent!.slice(-150_000);
-  if (atBottom) term.scrollTop = term.scrollHeight;
+  appendTo(term, text);
+}
+/** Messages from the emulator itself (firmware loading, SD card sync, errors). */
+function logWrite(text: string) {
+  appendTo(emuLog, text);
 }
 termIn.addEventListener('keydown', (e) => {
   e.stopPropagation();
@@ -275,7 +257,13 @@ termIn.addEventListener('keydown', (e) => {
   }
 });
 termIn.addEventListener('keyup', (e) => e.stopPropagation());
-$<HTMLButtonElement>('term-clear').addEventListener('click', () => (term.textContent = ''));
+// The clear buttons sit in the <summary>: keep a click on them from toggling the box.
+for (const [id, pre] of [['term-clear', term], ['emu-log-clear', emuLog]] as const) {
+  $<HTMLButtonElement>(id).addEventListener('click', (e) => {
+    e.preventDefault();
+    pre.textContent = '';
+  });
+}
 
 // ---- Keys ----------------------------------------------------------------------------------
 
@@ -399,7 +387,7 @@ window.addEventListener('blur', () => releaseEverything());
 
 // ---- Worker messages --------------------------------------------------------------------
 
-const card = createCardUi(send, termWrite);
+const card = createCardUi(send, logWrite);
 const fwName = $<HTMLSpanElement>('fw-name');
 
 worker.onmessage = (ev: MessageEvent<FromWorker>) => {
@@ -407,8 +395,6 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
   if (card.handle(msg)) return;
   switch (msg.t) {
     case 'booted':
-      onBooted?.(msg.module);
-      onBooted = null;
       fwName.textContent = msg.firmware;
       fwName.title = msg.fromFlash ? 'Running from saved flash' : 'Default firmware (not saved)';
       break;
@@ -446,7 +432,7 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       break;
     case 'error':
       stats.textContent = 'crashed';
-      termWrite(`\n[emulator error] ${msg.message}\n`);
+      logWrite(`[emulator error] ${msg.message}\n`);
       break;
   }
 };
@@ -470,6 +456,37 @@ document.addEventListener('fullscreenchange', () => {
   if (!on) kbLock?.unlock();
   focusDevice();
 });
+
+// Phones (iPhone Safari among them) may have no element fullscreen at all.
+if (!document.fullscreenEnabled) $<HTMLButtonElement>('fullscreen').hidden = true;
+
+// ---- Options sheet (small screens) ----------------------------------------------------------
+// On a phone the device fills the screen and the side panel opens over it from this button; the
+// CSS media query decides when the button and the sheet exist, so on wide screens this is inert.
+const optionsBtn = $<HTMLButtonElement>('options-btn');
+function showOptions(open: boolean) {
+  document.body.classList.toggle('panel-open', open);
+  optionsBtn.setAttribute('aria-expanded', String(open));
+  if (open) $<HTMLElement>('panel').scrollTop = 0;
+}
+optionsBtn.addEventListener('click', () => showOptions(true));
+$<HTMLButtonElement>('panel-close').addEventListener('click', () => showOptions(false));
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.body.classList.contains('panel-open') && !help.open) showOptions(false);
+});
+
+// ---- Help -----------------------------------------------------------------------------------
+// A modal <dialog>: the page behind it is inert, so keys don't reach the PicoCalc while it is open.
+const help = $<HTMLDialogElement>('help');
+$<HTMLButtonElement>('help-btn').addEventListener('click', () => help.showModal());
+$<HTMLButtonElement>('help-close').addEventListener('click', () => help.close());
+help.addEventListener('click', (e) => {
+  // A click on the backdrop lands on the <dialog> itself, outside its content box.
+  const r = help.getBoundingClientRect();
+  const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  if (e.target === help && !inside) help.close();
+});
+help.addEventListener('close', () => focusDevice());
 
 // ---- Keyboard focus -------------------------------------------------------------------------
 // The PicoCalc keyboard has focus by default; it goes back to it after any control in the side

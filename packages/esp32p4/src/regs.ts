@@ -5,7 +5,9 @@ import type { Io } from './bus.js';
  * per-register read and write hooks for the registers that do something.
  */
 export class Regs implements Io {
-  readonly r = new Uint32Array(1024);
+  r: Uint32Array = new Uint32Array(1024);
+  /** Set by place: one byte per word, 1 where reads must call read() (see WasmJit.mirror). */
+  private hooks: Uint8Array | null = null;
   /** Hooks by word index (arrays: these are on the IO hot path). */
   private readonly rd: ((() => number) | null)[] = new Array(1024).fill(null);
   private readonly wr: (((v: number, old: number) => void) | null)[] = new Array(1024).fill(null);
@@ -20,6 +22,7 @@ export class Regs implements Io {
   /** Read hook for the word at `off`. */
   onRead(off: number, fn: () => number) {
     this.rd[off >> 2] = fn;
+    if (this.hooks) this.hooks[off >> 2] = 1;
     return this;
   }
 
@@ -48,6 +51,17 @@ export class Regs implements Io {
     }
     this.r[w >> 2] = nv;
     this.wr[w >> 2]?.(nv, old);
+  }
+
+  /**
+   * Moves the registers to `r` (another code reads it directly) and marks in `hooks` the words
+   * with a read hook, now and later. Direct reads skip `touched`: set it before placing.
+   */
+  place(r: Uint32Array, hooks: Uint8Array) {
+    r.set(this.r);
+    this.r = r;
+    this.hooks = hooks;
+    for (let i = 0; i < 1024; i++) hooks[i] = this.rd[i] || this.touched ? 1 : 0;
   }
 
   get(off: number) {

@@ -5,8 +5,9 @@
  */
 import { Bus, Mem } from './bus.js';
 import { Regs } from './regs.js';
-import { CLIC_LINES, Hart } from './rv32.js';
+import { CLIC_LINES, Hart, type HartHost } from './rv32.js';
 import { RvJit } from './jit.js';
+import { Arena, PT, STORE_SYNCED, TIMER, WATCH, WPT, WasmJit, X_PC } from './wjit.js';
 import { HexPsram, SpiFlash } from './spiflash.js';
 import { I2cController } from './periph/i2c.js';
 import { Gpio } from './periph/gpio.js';
@@ -77,8 +78,8 @@ export const BASE = {
 
 /** CPU instructions per second (one cycle each). */
 export const CPU_HZ = 400_000_000;
-/** Registers that identify a time-poll loop: ra, sp, s0-s11. */
-const SPIN_REGS = [1, 2, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+/** Registers that identify a time-poll loop: ra, sp, s0-s11 (the ones wasm blocks write back for it). */
+const SPIN_REGS = STORE_SYNCED;
 /** Identical time reads in a row (after the first) before a core is treated as waiting on the clock. */
 const SPIN_PASSES = 2;
 /**
@@ -106,10 +107,10 @@ interface Timer {
 
 export class Esp32P4 {
   readonly bus = new Bus();
-  readonly rom = new Mem(0x20000);
-  readonly l2mem = new Mem(0xc0000);
-  readonly tcm = new Mem(0x10000);
-  readonly lpram = new Mem(0x10000);
+  readonly rom: Mem;
+  readonly l2mem: Mem;
+  readonly tcm: Mem;
+  readonly lpram: Mem;
   readonly flash: Mem;
   readonly psram: Mem;
   readonly harts: Hart[];
@@ -147,15 +148,50 @@ export class Esp32P4 {
   readonly ahbDma: Gdma;
   /** I2S0 (TX only); `onSamples` receives the stereo PCM it plays. */
   readonly i2s0: I2s;
-  /** Block compiler shared by both cores. */
-  readonly jit = new RvJit();
+  /** Block compiler shared by both cores: the wasm one (Esp32P4.wasm) or the JS one. */
+  readonly jit: RvJit | WasmJit;
+  /** Guest memory and JIT tables in one wasm memory (when the wasm compiler is used). */
+  readonly arena: Arena | null = null;
 
   constructor(opts: { flashSize?: number; psramSize?: number } = {}) {
-    this.flash = new Mem(opts.flashSize ?? 16 * MB);
+    const flashSize = opts.flashSize ?? 16 * MB;
+    const psramSize = opts.psramSize ?? 32 * MB;
+    const useWasm = Esp32P4.jit && Esp32P4.wasm && typeof WebAssembly !== 'undefined';
+    const sizes = [0x20000, 0xc0000, 0x10000, 0x10000, flashSize, psramSize];
+    let mem = (size: number) => new Mem(size);
+    if (useWasm) {
+      const arena = new Arena(sizes);
+      this.arena = arena;
+      mem = (size) => arena.alloc(size, (at) => new Mem(size, at));
+    }
+    [this.rom, this.l2mem, this.tcm, this.lpram, this.flash, this.psram] = sizes.map(mem);
     this.flash.u8.fill(0xff);
-    this.psram = new Mem(opts.psramSize ?? 32 * MB);
     const bus = this.bus;
-    const host = { bus, jit: Esp32P4.jit ? this.jit : undefined };
+    // Time-read state, where wasm blocks latch the systimer themselves (else a buffer of its own).
+    const tb = this.arena ? this.arena.buf : new ArrayBuffer(TIMER.END);
+    const f64 = (at: number, n: number) => new Float64Array(tb, at, n);
+    this.unitBase = f64(TIMER.UNIT, 2);
+    this.lastRead = f64(TIMER.LAST, 2);
+    this.timerNow = f64(TIMER.NOW, 1);
+    this.timerSpeed = f64(TIMER.SPEED, 1);
+    f64(TIMER.DIV, 1)[0] = SYSTIMER_DIV;
+    f64(TIMER.GAP, 1)[0] = SPIN_GAP;
+    this.timerCtx = new Int32Array(tb, 0, TIMER.END >> 2);
+    this.spinRepeats = new Int32Array(tb, TIMER.REPEATS, 2);
+    this.parkLen = new Int32Array(tb, TIMER.PARK, 2);
+    const nsig = SPIN_REGS.length + 1;
+    this.spinSig = [0, 1].map((k) => new Int32Array(tb, TIMER.SIG + k * nsig * 4, nsig));
+    let host: HartHost;
+    if (this.arena) {
+      const arena = this.arena;
+      bus.attach(arena.i32, PT, WPT, WATCH);
+      const wjit = new WasmJit(arena, bus);
+      this.jit = wjit;
+      host = { bus, wjit, regs: (k) => arena.regs(k) };
+    } else {
+      this.jit = new RvJit();
+      host = { bus, jit: Esp32P4.jit ? this.jit : undefined };
+    }
     bus.onCodeWrite = (m, off) => this.jit.invalidate(m, off);
     bus.onRemap = () => this.jit.flush();
     this.harts = [new Hart(0, host), new Hart(1, host)];
@@ -192,14 +228,18 @@ export class Esp32P4 {
     this.initMmu();
     this.initIntMatrix();
     this.initSystimer();
+    if (this.jit instanceof WasmJit) {
+      const st = this.block(BASE.SYSTIMER);
+      this.jit.mirror(BASE.SYSTIMER, (r, hooks) => st.place(r, hooks));
+    }
     this.initUart();
     for (const [k, base] of [BASE.I2C0, BASE.I2C1].entries())
       this.i2c.push(
         new I2cController(
           this.block(base),
           (on) => this.irq(SRC.I2C0 + k, on),
-          () => this.now,
-          (dt, fn) => this.schedule(this.now + dt, fn),
+          () => this.time(),
+          (dt, fn) => this.schedule(this.time() + dt, fn),
         ),
       );
     this.gpio = new Gpio(this.block(BASE.GPIO));
@@ -213,8 +253,8 @@ export class Esp32P4 {
           this.gdma,
           k ? DMA_PERI.SPI3 : DMA_PERI.SPI2,
           (on) => this.irq(SRC.SPI2 + k, on),
-          () => this.now,
-          (dt, fn) => this.schedule(this.now + dt, fn),
+          () => this.time(),
+          (dt, fn) => this.schedule(this.time() + dt, fn),
         ),
       );
     this.ahbDma = new Gdma(
@@ -224,7 +264,7 @@ export class Esp32P4 {
       AHB_LAYOUT,
     );
     this.i2s0 = new I2s(this.block(BASE.I2S0), this.ahbDma, DMA_PERI.I2S0, CPU_HZ, (dt, fn) =>
-      this.schedule(this.now + dt, fn),
+      this.schedule(this.time() + dt, fn),
     );
     new Sha(this.block(BASE.SHA), (max) => this.gdma.txPull(DMA_PERI.SHA, max));
     this.initUsbSerialJtag();
@@ -284,7 +324,7 @@ export class Esp32P4 {
   bootApp(offset = 0x10000): number {
     const f = this.flash.u8;
     if (f[offset] !== 0xe9) throw new Error(`no app image at flash 0x${offset.toString(16)}`);
-    const dv = new DataView(f.buffer);
+    const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
     const n = f[offset + 1];
     const entry = dv.getUint32(offset + 4, true);
     let o = offset + 24;
@@ -411,6 +451,7 @@ export class Esp32P4 {
 
   /** Runs `fn` when `now` reaches `at` (CPU cycles). */
   schedule(at: number, fn: () => void): Timer {
+    if (this.solo !== null && at < this.soloEnd) this.endSolo();
     const t = { at, fn };
     let i = this.timers.length;
     while (i > 0 && this.timers[i - 1].at > at) i--;
@@ -425,21 +466,44 @@ export class Esp32P4 {
   }
 
   private systimerTimers: (Timer | null)[] = [null, null, null];
-  private unitBase = [0, 0];
+  /** Systimer unit offsets, and the time context below, in the arena (see wjit TIMER). */
+  private unitBase!: Float64Array;
+  private timerCtx!: Int32Array;
+  private timerNow!: Float64Array;
+  private timerSpeed!: Float64Array;
+
+  /** The current cycle: within a solo slice, as far as the running core has got. */
+  time(): number {
+    if (this.solo === null) return this.now;
+    const k = this.solo.icount;
+    return this.now + (this.speed >= 1 ? k : Math.floor(k / this.speed));
+  }
+
+  /**
+   * Tells wasm blocks what time() is while the current core runs (see wjit TIMER): now, plus the
+   * core's instructions (scaled by speed) in a solo slice.
+   */
+  private timeContext() {
+    const t = this.timerCtx;
+    this.timerNow[0] = this.now;
+    this.timerSpeed[0] = this.speed >= 1 ? 1 : this.speed;
+    t[TIMER.CUR >> 2] = this.cur;
+    t[TIMER.MODE >> 2] = this.solo === null ? 1 : 2;
+  }
 
   /** Systimer unit value (16 MHz ticks). */
   systimerValue(unit: number): number {
-    return Math.floor(this.now / SYSTIMER_DIV) + this.unitBase[unit];
+    return Math.floor(this.time() / SYSTIMER_DIV) + this.unitBase[unit];
   }
 
   /** Per core: callee-saved state at its last systimer snapshot, and how often it repeated. */
-  private spinSig = [new Int32Array(SPIN_REGS.length + 1), new Int32Array(SPIN_REGS.length + 1)];
-  private spinRepeats = [0, 0];
+  private spinSig!: Int32Array[];
+  private spinRepeats!: Int32Array;
   /** Where each core was (now + instructions into its run) at its last time read. */
-  private lastRead = [0, 0];
+  private lastRead!: Float64Array;
   /** Per core: parked (treated as idle) until this cycle, unless an interrupt arrives. */
   private parkUntil = [0, 0];
-  private parkLen = [0, 0];
+  private parkLen!: Int32Array;
   /** Time-poll loops fast-forwarded (diagnostics). */
   spinYields = 0;
 
@@ -453,11 +517,15 @@ export class Esp32P4 {
   private noteTimeRead() {
     const c = this.cur;
     const h = this.harts[c];
-    const sig = this.spinSig[c];
     const at = this.now + h.icount;
-    let same = sig[0] === h.pc && at - this.lastRead[c] <= SPIN_GAP;
+    const w = this.jit;
+    // In the wasm JIT the read is the slow path of a store (UNITn_OP), which wrote back these
+    // registers and its pc; h.pc is stale.
+    const pc = w instanceof WasmJit && w.running ? h.x[X_PC] : h.pc;
+    const sig = this.spinSig[c];
+    let same = sig[0] === pc && at - this.lastRead[c] <= SPIN_GAP;
     this.lastRead[c] = at;
-    sig[0] = h.pc;
+    sig[0] = pc;
     for (let i = 0; i < SPIN_REGS.length; i++) {
       const v = h.x[SPIN_REGS[i]];
       if (sig[i + 1] !== v) {
@@ -475,7 +543,7 @@ export class Esp32P4 {
       this.spinYields++;
       const len = this.parkLen[c] ? Math.min(this.parkLen[c] * 2, Esp32P4.parkMax) : Esp32P4.parkMin;
       this.parkLen[c] = len;
-      this.parkUntil[c] = this.now + len;
+      this.parkUntil[c] = this.time() + len;
       h.requestYield();
     }
   }
@@ -498,7 +566,7 @@ export class Esp32P4 {
       r.onWrite(0x5c + u * 4, (v) => {
         if (v & 1) {
           const want = (r.get(0xc + u * 8) & 0xfffff) * 4294967296 + r.get(0x10 + u * 8);
-          this.unitBase[u] = want - Math.floor(this.now / SYSTIMER_DIV);
+          this.unitBase[u] = want - Math.floor(this.time() / SYSTIMER_DIV);
         }
       });
     }
@@ -511,7 +579,7 @@ export class Esp32P4 {
       const target = r.get(0x74 + k * 8 + 4) * 4294967296 + r.get(0x74 + k * 8);
       const now = this.systimerValue(unit);
       const due = Math.max(target, now);
-      const at = Math.max(this.now, Math.ceil((due - this.unitBase[unit]) * SYSTIMER_DIV));
+      const at = Math.max(this.time(), Math.ceil((due - this.unitBase[unit]) * SYSTIMER_DIV));
       this.systimerTimers[k] = this.schedule(at, () => {
         this.systimerTimers[k] = null;
         r.set(0x68, r.get(0x68) | (1 << k));
@@ -634,6 +702,7 @@ export class Esp32P4 {
       if (old & (1 << 8) && !(v & (1 << 8))) {
         h.reset(0x4fc00b10);
         h.halted = false;
+        this.endSolo();
       } else if (v & (1 << 8)) h.halted = true;
     });
     ck.onRead(0xbc, () => ck.get(0xbc) | 0x155); // every PLL calibration has ended
@@ -674,13 +743,13 @@ export class Esp32P4 {
       const div = (c >>> 13) & 0xffff || 65536;
       return 40e6 / Math.max(2, div) / CPU_HZ; // ticks per CPU cycle
     };
-    const value = () => base0 + (this.now - since) * rate();
+    const value = () => base0 + (this.time() - since) * rate();
     r.onWrite(0x0, (_v, old) => {
       // Re-base the count whenever its rate may change.
       const c = r.get(0x0);
       r.set(0x0, old);
       base0 = value();
-      since = this.now;
+      since = this.time();
       r.set(0x0, c);
     });
     r.onWrite(0xc, () => {
@@ -691,7 +760,7 @@ export class Esp32P4 {
     });
     r.onWrite(0x20, () => {
       base0 = r.get(0x18) + (r.get(0x1c) & 0x3fffff) * 4294967296;
-      since = this.now;
+      since = this.time();
     });
   }
 
@@ -720,8 +789,16 @@ export class Esp32P4 {
 
   /** Instructions a core runs before the other gets a turn. */
   static quantum = 1000;
-  /** Compile hot code to JS (off: interpret everything, for debugging the compiler). */
+  /**
+   * Instructions a core runs in one go while the other sleeps. Its clock moves on within the slice
+   * (time() counts its instructions), and the slice ends early when the sleeper may wake (an
+   * interrupt it would take, or its release from reset) or a timer is set to fall due inside it.
+   */
+  static soloQuantum = 20000;
+  /** Compile hot code (off: interpret everything, for debugging the compiler). */
   static jit = true;
+  /** Compile to WebAssembly rather than JS (read when an Esp32P4 is made). */
+  static wasm = true;
   /** Identical time reads in a row before a core counts as waiting on the clock (Infinity: off). */
   static spinPasses = SPIN_PASSES;
   /** First and longest park (cycles) of a core waiting on the clock. */
@@ -750,18 +827,67 @@ export class Esp32P4 {
         this.now = Math.min(end, wake);
         continue;
       }
+      if (idle0 !== idle1 && Esp32P4.soloQuantum > Esp32P4.quantum) {
+        this.runSolo(idle0 ? 1 : 0, end, nextT);
+        continue;
+      }
       const q = Math.max(1, Math.min(Esp32P4.quantum, end - this.now, nextT - this.now));
       const n = this.speed >= 1 ? q : Math.max(1, Math.round(q * this.speed));
       if (!idle0) {
         this.cur = 0;
+        this.timeContext();
         h0.run(n);
       }
       if (!idle1) {
         this.cur = 1;
+        this.timeContext();
         h1.run(n);
       }
       this.cur = 0;
       this.now += q;
     }
+  }
+
+  /** The core running solo while the other sleeps, if one is (see endSolo()). */
+  private solo: Hart | null = null;
+  /** Where the solo slice would end. */
+  private soloEnd = 0;
+  private soloEnded = false;
+
+  /** Ends a solo slice early: the sleeping core may wake, or a timer falls due within it. */
+  private endSolo() {
+    if (this.solo === null || this.soloEnded) return;
+    this.soloEnded = true;
+    this.solo.requestYield();
+  }
+
+  /** Runs core `c` alone for up to soloQuantum cycles, until the other core may wake. */
+  private runSolo(c: number, end: number, nextT: number) {
+    const h = this.harts[c];
+    const o = this.harts[c ^ 1];
+    let q = Math.min(Esp32P4.soloQuantum, end - this.now, nextT - this.now);
+    if (!o.halted && !o.waiting) q = Math.min(q, this.parkUntil[c ^ 1] - this.now);
+    q = Math.max(1, q);
+    const n = this.speed >= 1 ? q : Math.max(1, Math.round(q * this.speed));
+    this.solo = h;
+    this.soloEnd = this.now + q;
+    this.soloEnded = false;
+    o.clic.onChange = () => {
+      if (!o.halted && o.irqPending()) this.endSolo();
+    };
+    this.cur = c;
+    h.icount = 0;
+    this.timeContext();
+    const ran = h.run(n);
+    o.clic.onChange = null;
+    this.solo = null;
+    this.cur = 0;
+    if (ran < n) {
+      // Stopped early (the sleeper woke, WFI, or a park): time moves only as far as the core got,
+      // or to the end of its park, so nothing else starts late.
+      const got = this.speed >= 1 ? ran : Math.round(ran / this.speed);
+      q = Math.max(1, Math.min(q, Math.max(got, this.parkUntil[c] - this.now)));
+    }
+    this.now += q;
   }
 }

@@ -16,12 +16,20 @@ export class Mem {
   readonly i32: Int32Array;
   /** Per 256 bytes: 1 if compiled code was built from them (see RvJit). */
   readonly code: Uint8Array;
-  constructor(readonly size: number) {
-    const buf = new ArrayBuffer(size);
-    this.u8 = new Uint8Array(buf);
-    this.u16 = new Uint16Array(buf);
-    this.i32 = new Int32Array(buf);
-    this.code = new Uint8Array((size >>> 8) + 1);
+  /** Byte address in the wasm arena (see wjit.ts), or -1 for a Mem of its own. */
+  readonly host: number;
+  /** `at`: place it in a shared buffer at byte `host`, with its code map at byte `code`. */
+  constructor(
+    readonly size: number,
+    at?: { buf: ArrayBuffer; host: number; code: number },
+  ) {
+    const buf = at?.buf ?? new ArrayBuffer(size);
+    const off = at?.host ?? 0;
+    this.u8 = new Uint8Array(buf, off, size);
+    this.u16 = new Uint16Array(buf, off, size >>> 1);
+    this.i32 = new Int32Array(buf, off, size >>> 2);
+    this.code = at ? new Uint8Array(buf, at.code, (size >>> 8) + 1) : new Uint8Array((size >>> 8) + 1);
+    this.host = at ? at.host : -1;
   }
 }
 
@@ -52,7 +60,22 @@ export class Bus {
    * Call onStore on stores: set while some core holds an LR reservation (and until the next store
    * after it lets go), so compiled code can store directly the rest of the time.
    */
-  watch = false;
+  get watch() {
+    return this._watch;
+  }
+  set watch(v: boolean) {
+    this._watch = v;
+    if (this.flags) this.flags[this.watchAt] = v ? 1 : 0;
+  }
+  private _watch = false;
+  /**
+   * Mirrors for compiled wasm code (see wjit.ts), all in the arena: per 64 KB page `host - page
+   * base` or 1 (unmapped; read-only too in wpt), and the word the watch flag is kept in.
+   */
+  private pt: Int32Array | null = null;
+  private wpt: Int32Array | null = null;
+  private flags: Int32Array | null = null;
+  private watchAt = 0;
   /** A store hit bytes marked as compiled code. */
   onCodeWrite: ((m: Mem, off: number) => void) | null = null;
   /** The address map changed (code compiled from the old mapping is stale). */
@@ -64,6 +87,7 @@ export class Bus {
       const pg: Page = { m, base: offset + i, ro, u8: m.u8, u16: m.u16, i32: m.i32, code: m.code };
       this.pages[((addr + i) >>> 16) & 0xffff] = pg;
       this.wpages[((addr + i) >>> 16) & 0xffff] = ro ? null : pg;
+      this.mirror(((addr + i) >>> 16) & 0xffff);
     }
     this.onRemap?.();
   }
@@ -72,8 +96,31 @@ export class Bus {
     for (let i = 0; i < size; i += 0x10000) {
       this.pages[((addr + i) >>> 16) & 0xffff] = null;
       this.wpages[((addr + i) >>> 16) & 0xffff] = null;
+      this.mirror(((addr + i) >>> 16) & 0xffff);
     }
     this.onRemap?.();
+  }
+
+  /**
+   * Keeps page tables in `i32` (an arena) at byte addresses `pt`/`wpt` in step with the map, and
+   * the watch flag at byte `watchAt`.
+   */
+  attach(i32: Int32Array, pt: number, wpt: number, watchAt: number) {
+    this.pt = i32.subarray(pt >> 2, (pt >> 2) + 65536);
+    this.wpt = i32.subarray(wpt >> 2, (wpt >> 2) + 65536);
+    this.flags = i32;
+    this.watchAt = watchAt >> 2;
+    for (let v = 0; v < 65536; v++) this.mirror(v);
+    this.watch = this._watch;
+  }
+
+  private mirror(vpn: number) {
+    if (!this.pt) return;
+    const p = this.pages[vpn];
+    let d = 1;
+    if (p && p.m.host >= 0 && ((p.m.host + p.base) & 0xffff) === 0) d = (p.m.host + p.base - (vpn << 16)) | 0;
+    this.pt[vpn] = d;
+    this.wpt![vpn] = p && !p.ro ? d : 1;
   }
 
   /** Maps a register block over `size` bytes (4 KB multiple). */

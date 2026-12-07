@@ -48,7 +48,7 @@ const EMPTY = 1;
 /** The cache slot for `pc`. Folding in the high half keeps ROM (0x4fc…) and SRAM (0x4ff…) apart. */
 export const slotOf = (pc: number) => ((pc >>> 1) ^ (pc >>> 15)) & CACHE_MASK;
 
-function overlaps(b: Block, lo: number, hi: number) {
+export function overlaps(b: { start: number; end: number; segs: number[] }, lo: number, hi: number) {
   if (b.end <= lo || b.start >= hi) return false;
   const s = b.segs;
   for (let i = 0; i < s.length; i += 2) if (s[i + 1] > lo && s[i] < hi) return true;

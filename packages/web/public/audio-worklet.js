@@ -1,27 +1,37 @@
-// Plays interleaved stereo Float32 chunks posted from the main thread, with a small jitter buffer.
+// Plays interleaved stereo Float32 chunks posted from the main thread through a jitter buffer.
+// The emulator delivers audio in bursts (one chunk per worker tick, irregularly spaced), so playback
+// waits until TARGET frames are queued, then holds the queue near TARGET by playing up to 0.5%
+// faster or slower (linear interpolation) instead of skipping. When the queue runs dry it fades
+// out and re-primes rather than dropping to zero mid-wave, which would click.
+const SIZE = 48000; // 1 s of stereo frames
+const TARGET = 3360; // 70 ms
+const MAX = 14400; // 300 ms: beyond this the emulator ran far ahead; skip back to TARGET
+const MAX_SKEW = 0.005;
+
 class PicoCalcAudio extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.size = 48000; // 0.5 s stereo frames
-    this.buf = new Float32Array(this.size * 2);
+    this.buf = new Float32Array(SIZE * 2);
     this.read = 0;
     this.write = 0;
-    this.count = 0;
+    this.count = 0; // frames queued from `read`
+    this.frac = 0; // position between frame `read` and the next
+    this.playing = false;
+    this.lastL = 0;
+    this.lastR = 0;
     this.port.onmessage = (e) => {
       const s = e.data;
       const frames = s.length >> 1;
-      // Drop the oldest audio if the emulator runs ahead (keeps latency bounded).
-      const max = 9600; // 200 ms
       for (let i = 0; i < frames; i++) {
         this.buf[this.write * 2] = s[i * 2];
         this.buf[this.write * 2 + 1] = s[i * 2 + 1];
-        this.write = (this.write + 1) % this.size;
-        if (this.count < this.size) this.count++;
-        else this.read = (this.read + 1) % this.size;
+        this.write = (this.write + 1) % SIZE;
+        if (this.count < SIZE) this.count++;
+        else this.read = (this.read + 1) % SIZE;
       }
-      while (this.count > max) {
-        this.read = (this.read + 1) % this.size;
-        this.count--;
+      if (this.count > MAX) {
+        this.read = (this.read + this.count - TARGET) % SIZE;
+        this.count = TARGET;
       }
     };
   }
@@ -30,16 +40,31 @@ class PicoCalcAudio extends AudioWorkletProcessor {
     const out = outputs[0];
     const l = out[0];
     const r = out[1] || out[0];
+    if (!this.playing && this.count >= TARGET) this.playing = true;
+    const skew = (this.count - TARGET) / TARGET;
+    const step = 1 + Math.max(-MAX_SKEW, Math.min(MAX_SKEW, skew * MAX_SKEW));
+    const buf = this.buf;
     for (let i = 0; i < l.length; i++) {
-      if (this.count > 0) {
-        l[i] = this.buf[this.read * 2];
-        r[i] = this.buf[this.read * 2 + 1];
-        this.read = (this.read + 1) % this.size;
-        this.count--;
+      if (this.playing && this.count >= 2) {
+        const a = this.read * 2;
+        const b = ((this.read + 1) % SIZE) * 2;
+        const f = this.frac;
+        this.lastL = buf[a] + (buf[b] - buf[a]) * f;
+        this.lastR = buf[a + 1] + (buf[b + 1] - buf[a + 1]) * f;
+        this.frac += step;
+        while (this.frac >= 1) {
+          this.frac -= 1;
+          this.read = (this.read + 1) % SIZE;
+          this.count--;
+        }
       } else {
-        l[i] = 0;
-        r[i] = 0;
+        // Ran dry: fade the last level out (~5 ms) and wait for TARGET frames again.
+        this.playing = false;
+        this.lastL *= 0.995;
+        this.lastR *= 0.995;
       }
+      l[i] = this.lastL;
+      r[i] = this.lastR;
     }
     return true;
   }

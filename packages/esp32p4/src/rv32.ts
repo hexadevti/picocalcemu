@@ -6,6 +6,7 @@
  */
 import type { Bus } from './bus.js';
 import { COMPILED, slotOf, type RvJit } from './jit.js';
+import { REGS, REGS_STRIDE, X_RUN, type WasmJit } from './wjit.js';
 
 const MSTATUS_MIE = 1 << 3;
 const MSTATUS_MPIE = 1 << 7;
@@ -50,6 +51,13 @@ export const CSR = {
 /** Interrupt lines of one core's CLIC: 16 internal + 32 from the interrupt matrix. */
 export const CLIC_LINES = 48;
 
+/** The AMO funct5 values implemented (word size): LR, SC, swap, add, xor, and, or, min/max(u). */
+export const AMO_OPS = new Uint8Array(32);
+for (const op of [0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28]) AMO_OPS[op] = 1;
+
+/** True if CSR `n` can be accessed by compiled code (see Hart.csrOp): not FP or a counter. */
+export const csrCompilable = (n: number) => n > 3 && (n & 0xf00) !== 0xb00 && (n & 0xf00) !== 0xc00;
+
 /** The core-local interrupt controller registers (CLIC_INT_CTRL_REG(i) bytes: IP, IE, ATTR, CTL). */
 export class Clic {
   readonly ip = new Uint8Array(CLIC_LINES);
@@ -62,6 +70,8 @@ export class Clic {
   nlbits = 3;
   /** Bumped on every change, so a core knows to look for a new interrupt. */
   version = 0;
+  /** Called after an outside change (line input or register write), if set. */
+  onChange: (() => void) | null = null;
 
   /** Sets the input of line `i` (from the interrupt matrix). */
   setLine(i: number, on: boolean) {
@@ -73,6 +83,7 @@ export class Clic {
       if (v) this.ip[i] = 1;
     } else this.ip[i] = v;
     this.version++;
+    this.onChange?.();
   }
 
   /** The highest-level enabled pending line above `thresh`, or -1. */
@@ -127,6 +138,7 @@ export class Clic {
       else this.ctl[i] = (b & 0xe0) | 0x1f;
     }
     this.version++;
+    this.onChange?.();
   }
 }
 
@@ -326,11 +338,18 @@ export interface HartHost {
   onTrap?(hart: Hart, cause: number, tval: number): boolean | void;
   /** Block compiler shared by the cores; without one every instruction is interpreted. */
   jit?: RvJit;
+  /** The WebAssembly block compiler (takes precedence over `jit`); x must then be `regs(hartId)`. */
+  wjit?: WasmJit;
+  /** Where the hart keeps its registers (NREGS words; see wjit.ts). */
+  regs?: (hartId: number) => Int32Array;
 }
 
 export class Hart {
-  /** x0-x31; x[32] is scratch: a compiled block leaves the count of instructions it ran there. */
-  readonly x = new Int32Array(33);
+  /**
+   * x0-x31; x[32] is scratch: a compiled block leaves the count of instructions it ran there;
+   * x[33]: instructions the wasm dispatcher ran (see wjit.ts).
+   */
+  readonly x: Int32Array;
   readonly f = new Float32Array(32);
   readonly fi = new Int32Array(this.f.buffer);
   pc = 0;
@@ -349,7 +368,8 @@ export class Hart {
   icount = 0;
   /** Ends the current run() at the next instruction boundary (see requestYield). */
   private yieldNow = false;
-  private clicSeen = -1;
+  /** The CLIC version the hart last checked for interrupts (-1/-2: check now). */
+  clicSeen = -1;
   private bus: Bus;
 
   constructor(
@@ -357,6 +377,7 @@ export class Hart {
     private readonly host: HartHost,
   ) {
     this.bus = host.bus;
+    this.x = host.regs?.(hartId) ?? new Int32Array(35);
     this.csr[CSR.mhartid] = hartId;
     this.csr[CSR.misa] = (1 << 30) | 0b1000100101101; // RV32 IMAFC + X
     this.csr[CSR.mstatus] = MSTATUS_MPP;
@@ -371,6 +392,72 @@ export class Hart {
     this.csr[CSR.mstatus] = MSTATUS_MPP;
     this.csr[CSR.mintthresh] = 0;
     this.csr[CSR.mintstatus] = 0;
+  }
+
+  /**
+   * A CSR instruction (csrrw/s/c, f3 1-3 or 5-7) with source `src` (rs1's value or the immediate);
+   * returns the old value. For compiled code: `n` must satisfy csrCompilable.
+   */
+  csrOp(ins: number, src: number): number {
+    const n = ins >>> 20;
+    const old = this.csrRead(n);
+    const f3 = (ins >> 12) & 3;
+    if (f3 === 1) this.csrWrite(n, src);
+    else if ((ins >> 15) & 31) this.csrWrite(n, f3 === 2 ? old | src : old & ~src);
+    return old;
+  }
+
+  /** A word AMO (funct5 in AMO_OPS) at `a` with operand `b`; returns the value for rd. */
+  amo(ins: number, a: number, b: number): number {
+    const bus = this.bus;
+    const op = ins >>> 27;
+    if (op === 2) {
+      // LR
+      const v = bus.read32(a);
+      this.resv = a;
+      bus.watch = true; // other cores' stores must now break the reservation
+      return v;
+    }
+    if (op === 3) {
+      // SC
+      const ok = this.resv === a;
+      this.resv = -1;
+      if (!ok) return 1;
+      bus.write32(a, b);
+      return 0;
+    }
+    const old = bus.read32(a);
+    let v: number;
+    switch (op) {
+      case 1:
+        v = b;
+        break;
+      case 0:
+        v = old + b;
+        break;
+      case 4:
+        v = old ^ b;
+        break;
+      case 12:
+        v = old & b;
+        break;
+      case 8:
+        v = old | b;
+        break;
+      case 16:
+        v = old < b ? old : b;
+        break;
+      case 20:
+        v = old > b ? old : b;
+        break;
+      case 24:
+        v = old >>> 0 < b >>> 0 ? old : b;
+        break;
+      default:
+        v = old >>> 0 > b >>> 0 ? old : b;
+    }
+    bus.write32(a, v | 0);
+    return old;
   }
 
   private csrRead(n: number): number {
@@ -465,6 +552,23 @@ export class Hart {
     return (tv & 3) === 3 ? tv & ~0x3f : tv & ~3;
   }
 
+  /**
+   * True if checkIrq would take an interrupt now (or a yield is due). If it would not, marks the
+   * CLIC as seen, as checkIrq does, so the run loop needn't look again.
+   */
+  irqDue(): boolean {
+    if (this.yieldNow) return true;
+    const clic = this.clic;
+    if (clic.version === this.clicSeen) return false;
+    const c = this.csr;
+    if (c[CSR.mstatus] & MSTATUS_MIE) {
+      const mil = (c[CSR.mintstatus] >>> 24) & 0xff;
+      if (clic.best(Math.max(mil, c[CSR.mintthresh] & 0xff)) >= 0) return true;
+    }
+    this.clicSeen = clic.version;
+    return false;
+  }
+
   /** Takes the best pending interrupt if it may preempt. Returns true if it did. */
   private checkIrq(): boolean {
     const c = this.csr;
@@ -531,9 +635,13 @@ export class Hart {
     const fi = this.fi;
     const bus = this.bus;
     const csr = this.csr;
-    const jit = this.host.jit ?? null;
+    const wjit = this.host.wjit ?? null;
+    const jit = wjit === null ? (this.host.jit ?? null) : null;
     const tags = jit?.tags;
     const vals = jit?.vals;
+    const wtags = wjit?.tags;
+    const wvals = wjit?.vals;
+    const r = REGS + this.hartId * REGS_STRIDE;
     let pc = this.pc;
     let n = 0;
     this.checkIrq();
@@ -553,7 +661,16 @@ export class Hart {
           entry = true;
         }
       }
-      if (jit !== null) {
+      if (wjit !== null) {
+        const i = slotOf(pc);
+        let k = wtags![i] === pc ? wvals![i] : wjit.fill(i, pc);
+        if (k === 0 && entry) k = wjit.visit(i, pc, bus);
+        if (k !== 0) {
+          pc = wjit.exec(this, r, pc, budget - n, n);
+          n += x[X_RUN] - 1;
+          continue;
+        }
+      } else if (jit !== null) {
         const i = slotOf(pc);
         let blk = tags![i] === pc ? vals![i] : jit.fill(i, pc);
         if (blk === null && entry) blk = jit.visit(i, pc, bus);
@@ -824,66 +941,12 @@ export class Hart {
         }
         case 0x2f: {
           // AMO (word only)
-          const a = x[rs1];
-          const op = ins >>> 27;
-          if (f3 !== 2) {
+          if (f3 !== 2 || !AMO_OPS[ins >>> 27]) {
             next = this.trap(2, ins, pc);
             break;
           }
-          if (op === 2) {
-            // LR
-            const v = bus.read32(a);
-            this.resv = a;
-            bus.watch = true; // other cores' stores must now break the reservation
-            if (rd) x[rd] = v;
-            break;
-          }
-          if (op === 3) {
-            // SC
-            if (this.resv === a) {
-              bus.write32(a, x[rs2]);
-              if (rd) x[rd] = 0;
-            } else if (rd) x[rd] = 1;
-            this.resv = -1;
-            break;
-          }
-          const old = bus.read32(a);
-          const b = x[rs2];
-          let v: number;
-          switch (op) {
-            case 1:
-              v = b;
-              break;
-            case 0:
-              v = old + b;
-              break;
-            case 4:
-              v = old ^ b;
-              break;
-            case 12:
-              v = old & b;
-              break;
-            case 8:
-              v = old | b;
-              break;
-            case 16:
-              v = old < b ? old : b;
-              break;
-            case 20:
-              v = old > b ? old : b;
-              break;
-            case 24:
-              v = old >>> 0 < b >>> 0 ? old : b;
-              break;
-            case 28:
-              v = old >>> 0 > b >>> 0 ? old : b;
-              break;
-            default:
-              next = this.trap(2, ins, pc);
-              v = old;
-          }
-          bus.write32(a, v | 0);
-          if (rd) x[rd] = old;
+          const v = this.amo(ins, x[rs1], x[rs2]);
+          if (rd) x[rd] = v;
           break;
         }
         case 0x07: // FLW
