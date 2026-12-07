@@ -23,6 +23,7 @@ import {
   RPOTPData,
   RPPowman,
   RPQMI,
+  QmiPsram,
   RPTicks,
   RPTRNG,
   StoredPeripheral,
@@ -328,7 +329,9 @@ export class RP2350 extends RP2040 {
     this.psm.bitsMask = 0x1ffffff;
     this.psm.proc1Bit = 1 << 24;
     this.qmi.cs0 = this.spiFlash;
+    if (this.options.psramSize) this.qmi.cs1 = new QmiPsram(this.options.psramSize);
     this.qmi.flashBytes = Math.min(this.flash.length, 16 * MB);
+    this.core0.rawTimer = this.core1.rawTimer = this.timers[0];
     this.qmi.updateDirect();
 
     this.core = this.core0;

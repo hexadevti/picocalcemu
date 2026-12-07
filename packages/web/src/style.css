@@ -456,3 +456,19 @@ button:hover,
   color: #cde;
   margin-top: 4px;
 }
+#card-sync-again.syncing {
+  color: #9cf;
+  border-color: #3a6a8f;
+  animation: sync-pulse 1s ease-in-out infinite alternate;
+}
+#card-sync-again.syncing:disabled {
+  opacity: 1;
+}
+@keyframes sync-pulse {
+  from {
+    background: #14202a;
+  }
+  to {
+    background: #22405a;
+  }
+}

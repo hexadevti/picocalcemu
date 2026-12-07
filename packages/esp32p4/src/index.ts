@@ -7,4 +7,6 @@ export * from './periph/gpio.js';
 export * from './periph/gdma.js';
 export * from './periph/i2s.js';
 export * from './periph/gpspi.js';
+export * from './periph/sha.js';
 export * from './rom.js';
+export * from './partitions.js';

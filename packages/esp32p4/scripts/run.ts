@@ -1,6 +1,6 @@
 // Headless bring-up runner for the ESP32-P4 model.
 //   npx tsx packages/esp32p4/scripts/run.ts <merged.bin> [ms=1000] [--elf app.elf] [--rom-elf rom.elf]
-//     [--sd card.img] [--put local=/remote ...] [--save-sd out.img]
+//     [--sd card.img] [--put local=/remote ...] [--save-sd out.img] [--app 0x20000]
 // --sd takes the same card image the Pico runner (packages/board/scripts/run.ts) and the web app use,
 // so one card serves every core module; without it the card is a blank 64 MB FAT32 one.
 // Prints the console output, unmapped accesses, and where the cores spend their time.
@@ -8,7 +8,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CPU_HZ, Esp32P4 } from '../src/index.js';
+import { bootAppOffset, CPU_HZ, Esp32P4 } from '../src/index.js';
 import { SouthBridge } from '../../board/src/devices/southbridge.js';
 import { Fat32, formatFat32 } from '../../storage/src/index.js';
 import { MemoryBlockDevice, SdCardSpi } from '../../board/src/devices/sdcard-spi.js';
@@ -32,6 +32,7 @@ const elfs = [opt('--elf'), opt('--rom-elf')].filter((x): x is string => !!x);
 const traceN = Number(opt('--trace') ?? 0);
 const regsLog = flag('--regs');
 const sdArg = opt('--sd');
+const appArg = opt('--app');
 const saveSd = opt('--save-sd');
 const puts: string[] = [];
 for (let p = opt('--put'); p; p = opt('--put')) puts.push(p);
@@ -160,7 +161,9 @@ for (const r of (soc as unknown as { blocks: Map<number, { base: number; read: (
     return v;
   };
 }
-const entry = soc.bootApp(0x10000);
+// The app the bootloader would pick: otadata slot, factory, or first OTA slot (see partitions.ts).
+const appOffset = bootAppOffset(soc.flash.u8);
+const entry = soc.bootApp(appArg !== undefined ? Number(appArg) : appOffset);
 console.error(`entry ${sym(entry)}`);
 
 const hot = [new Map<number, number>(), new Map<number, number>()];

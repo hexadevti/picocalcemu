@@ -10,6 +10,14 @@ import { MemoryBlockDevice, SdCardSpi } from '../src/devices/sdcard-spi.js';
 import { ALL_KEY_IDS, keysForChar, LCD_HEIGHT, LCD_WIDTH, PicoCalc } from '../src/index.js';
 import { uf2Chip } from '../src/firmware.js';
 import type { ModuleId } from '../src/modules.js';
+import { M33Jit } from '../../rp-core/src/index.js';
+// M33TREE=insns,branches,sideHot: trace-tree budgets (experiments).
+if (process.env.M33TREE) {
+  const [i, b, h] = process.env.M33TREE.split(/[,x]/).map(Number);
+  if (i) M33Jit.treeInsns = i;
+  if (!Number.isNaN(b)) M33Jit.treeBranches = b;
+  if (h) M33Jit.sideHot = h;
+}
 
 const args = process.argv.slice(2);
 const opt = (name: string) => {
@@ -46,11 +54,63 @@ const image = new Uint8Array(readFileSync(file));
 // --module pico|pico2|picolipo2; by default picked from the UF2 family (RP2350 images -> pico2).
 const moduleId = (moduleArg ?? (uf2Chip(image) === 'rp2350' ? 'pico2' : 'pico')) as ModuleId;
 const board = new PicoCalc({ module: moduleId });
+// --time-scale n: simulated time per CPU cycle (as the web worker sets when the host is slow).
+const timeScaleArg = opt('--time-scale');
+if (timeScaleArg) board.timeScale = Number(timeScaleArg);
 let uart = '';
 board.onUartByte = (b) => {
   uart += String.fromCharCode(b);
 };
 board.loadFirmware(image);
+// JITSTAT=1: compiles and SRAM invalidations per simulated second, and the most recompiled blocks.
+const jitStat = process.env.JITSTAT && board.jit ? { compiles: 0, drops: 0, starts: new Map<number, number>(), dropPcs: new Map<string, number>() } : null;
+const coreMs = [0, 0];
+const coreCycles = [0, 0];
+const wallByPc = new Map<number, number>();
+const srcLens: number[] = [];
+let srcDumped = false;
+const tierStat = process.env.TIERSTAT ? { tf: 0, mg: 0, sp: 0, ig: 0, other: 0, none: 0 } : null;
+const tierStatus = tierStat ? (new Function('f', 'return %GetOptimizationStatus(f)') as (f: unknown) => number) : () => 0;
+let runCalls = 0;
+let fineCalls = 0;
+if (jitStat) {
+  const j = board.jit as unknown as { compile(s: number): unknown; written(o: number, l: number): void; pageBlocks: Map<number, unknown[]> };
+  const compile = j.compile.bind(j);
+  j.compile = (s: number) => {
+    jitStat.compiles++;
+    jitStat.starts.set(s, (jitStat.starts.get(s) ?? 0) + 1);
+    return compile(s);
+  };
+  const b = board as unknown as { runCore(c: unknown, n: number, t: boolean): number };
+  const runCore = b.runCore.bind(board);
+  b.runCore = (c, n, t) => {
+    const t0 = performance.now();
+    const pc0 = (c as { PC: number }).PC;
+    runCalls++;
+    if ((board as unknown as { pioFine: boolean }).pioFine) fineCalls++;
+    const r = runCore(c, n, t);
+    const dt = performance.now() - t0;
+    coreMs[c === board.mcu.core1 ? 1 : 0] += dt;
+    if (c === board.mcu.core0) wallByPc.set(pc0 & ~0x3f, (wallByPc.get(pc0 & ~0x3f) ?? 0) + dt);
+    coreCycles[c === board.mcu.core1 ? 1 : 0] += r;
+    return r;
+  };
+  (j as unknown as { onCompile?: (s: number, src: string) => void }).onCompile = (_s, src) => {
+    srcLens.push(src.length);
+    if (process.env.DUMPBLK && src.length > 38000 && src.length < 44000 && !srcDumped) { srcDumped = true; writeFileSync(process.env.DUMPBLK, src); }
+  };
+  const written = j.written.bind(j);
+  j.written = (o: number, l: number) => {
+    const before = j.pageBlocks.get(o >>> 8)?.length ?? 0;
+    written(o, l);
+    const after = j.pageBlocks.get(o >>> 8)?.length ?? 0;
+    if (after < before) {
+      jitStat.drops += before - after;
+      const k = `w=0x${(0x20000000 + o).toString(16)} pc=0x${board.mcu.core.PC.toString(16)}`;
+      jitStat.dropPcs.set(k, (jitStat.dropPcs.get(k) ?? 0) + 1);
+    }
+  };
+}
 let sdCard: SdCardSpi | null = null;
 if (sdArg) {
   const dev =
@@ -98,6 +158,9 @@ if (sdArg) {
   if (!sdAt) board.sdCard = sdCard;
 }
 
+// --wav path: the audio, as sampled in simulated time, to a 16-bit stereo WAV file.
+const wavPath = opt('--wav');
+const wavChunks: Float32Array[] | null = wavPath ? [] : null;
 let audioPeak = 0;
 let audioLoud = 0;
 let audioSq = 0;
@@ -134,8 +197,32 @@ for (let t = 0; t < totalMs; t += sliceMs) {
       [...keys].reverse().forEach((k) => board.keyUp(k));
     }
   }
-  board.runFor(sliceMs);
-  for (const v of board.audio.drain()) {
+  if (tierStat) {
+    // TIERSTAT=1 (with --allow-natives-syntax): V8 tier of the block at core 0's PC, sampled.
+    const steps = Math.round((sliceMs * 1e6) / 3.333 / 200);
+    for (let i = 0; i < 200; i++) {
+      board.run(steps);
+      const b = (board.jit as unknown as { peek(pc: number): { fn: unknown } | null }).peek(board.mcu.core0.PC);
+      if (!b) { tierStat.none++; continue; }
+      const st = tierStatus(b.fn) as number;
+      if (st & 32) tierStat.tf++; else if (st & 16) tierStat.mg++; else if (st & 16384) tierStat.sp++; else if (st & 64) tierStat.ig++; else tierStat.other++;
+    }
+  } else board.runFor(sliceMs);
+  if (tierStat && (t + sliceMs) % 1000 === 0) {
+    const s = tierStat;
+    console.log(`tier t=${t + sliceMs}: turbofan ${s.tf} maglev ${s.mg} sparkplug ${s.sp} ignition ${s.ig} other ${s.other} no-block ${s.none}`);
+    s.tf = s.mg = s.sp = s.ig = s.other = s.none = 0;
+  }
+  if (jitStat && (t + sliceMs) % 1000 === 0) {
+    console.log(`jit t=${t + sliceMs}: +${jitStat.compiles} compiles, +${jitStat.drops} dropped by stores`);
+    console.log(`    core0 ${coreMs[0].toFixed(0)} ms, core1 ${coreMs[1].toFixed(0)} ms wall (${coreCycles[0]} / ${coreCycles[1]} cycles), ${runCalls} runCore calls, heap ${(process.memoryUsage().heapUsed / 1e6).toFixed(0)} MB, blocks ${(board.jit as unknown as { compiled: number }).compiled}`);
+    runCalls = fineCalls = 0;
+    jitStat.compiles = jitStat.drops = 0;
+    coreMs[0] = coreMs[1] = coreCycles[0] = coreCycles[1] = 0;
+  }
+  const drained = board.audio.drain();
+  if (wavChunks) wavChunks.push(drained);
+  for (const v of drained) {
     const a = Math.abs(v);
     if (a > audioPeak) audioPeak = a;
     if (a > 0.01) audioLoud++;
@@ -156,11 +243,36 @@ for (let t = 0; t < totalMs; t += sliceMs) {
   }
 }
 const wall = performance.now() - t0;
+if (jitStat) {
+  const top = (m: Map<string | number, number>) => [...m].sort((a, b) => b[1] - a[1]).slice(0, 12);
+  srcLens.sort((a, b) => a - b);
+  const q = (f: number) => srcLens[Math.floor(f * (srcLens.length - 1))];
+  console.log(`--- block source: ${srcLens.length} blocks, median ${q(0.5)} B, p90 ${q(0.9)}, p99 ${q(0.99)}, max ${q(1)}, total ${(srcLens.reduce((a, b) => a + b, 0) / 1e6).toFixed(1)} MB`);
+  console.log('--- most compiled block starts:');
+  for (const [s, n] of top(jitStat.starts)) console.log(`  0x${(s as number).toString(16)}  ${n}`);
+  console.log('--- core0 wall ms by 64-byte PC region at slice start:');
+  for (const [pc, ms] of [...wallByPc].sort((a, b) => b[1] - a[1]).slice(0, 15)) console.log(`  0x${pc.toString(16)}  ${ms.toFixed(0)}`);
+  console.log('--- stores that dropped blocks:');
+  for (const [k, n] of top(jitStat.dropPcs)) console.log(`  ${k}  ${n}`);
+}
 
 console.log(`--- ran ${totalMs} ms simulated in ${(wall / 1000).toFixed(1)} s (${((totalMs / wall) * 100).toFixed(0)}% speed)`);
 console.log(
   `--- audio: ${audioN / 2} frames, peak ${audioPeak.toFixed(3)}, rms ${Math.sqrt(audioSq / Math.max(1, audioN)).toFixed(3)}, ${audioLoud} samples above 1%`,
 );
+if (wavPath && wavChunks) {
+  const n = wavChunks.reduce((m, c) => m + c.length, 0);
+  const out = Buffer.alloc(44 + n * 2);
+  const rate = board.audio.sampleRate;
+  out.write('RIFF', 0); out.writeUInt32LE(36 + n * 2, 4); out.write('WAVEfmt ', 8);
+  out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(2, 22);
+  out.writeUInt32LE(rate, 24); out.writeUInt32LE(rate * 4, 28); out.writeUInt16LE(4, 32); out.writeUInt16LE(16, 34);
+  out.write('data', 36); out.writeUInt32LE(n * 2, 40);
+  let o = 44;
+  for (const c of wavChunks) for (const v of c) { out.writeInt16LE(Math.round(Math.max(-1, Math.min(1, v)) * 32767), o); o += 2; }
+  writeFileSync(wavPath, out);
+  console.log(`--- wav: ${n / 2} frames at ${rate} Hz to ${wavPath}`);
+}
 console.log('--- UART:');
 console.log(uart.replace(/\r/g, '') || '(nothing)');
 console.log('--- hot PCs (last 20%):');

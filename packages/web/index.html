@@ -60,11 +60,10 @@
           <div class="card-path" id="card-path"></div>
           <ul class="card-list" id="card-list"></ul>
           <div class="card-actions">
-            <label class="file-btn">
+            <label class="file-btn" title="Copy files into the card folder shown above">
               Upload…
               <input type="file" id="card-upload" multiple hidden />
             </label>
-            <label>to <select id="card-folder"></select></label>
             <button type="button" id="card-mkdir">New folder</button>
             <button type="button" id="card-recv">Receive from PC</button>
           </div>
@@ -73,8 +72,11 @@
               Upload folder…
               <input type="file" id="card-upload-dir" webkitdirectory multiple hidden />
             </label>
-            <button type="button" id="card-sync" title="Pick a PC folder; it is copied into the card folder shown above, and can be re-synced later (new and changed files only)">Sync PC folder…</button>
+            <button type="button" id="card-sync" title="Link a PC folder with the card folder open above and sync both ways: missing files are copied to the other side, changed files replace the older copy. Needs Chrome or Edge.">Sync PC folder…</button>
             <button type="button" id="card-sync-again" hidden></button>
+            <label id="card-sync-auto-label" title="Sync by itself whenever files change on the PC or on the card (checked every 3 s)" hidden>
+              <input type="checkbox" id="card-sync-auto" checked /> auto
+            </label>
             <button type="button" id="card-sync-forget" title="Stop syncing this PC folder" hidden>✕</button>
           </div>
           <div class="recv" id="recv" hidden></div>

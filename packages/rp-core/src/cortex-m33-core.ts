@@ -113,6 +113,8 @@ export class CortexM33Core extends CortexM0Core {
   FPCA = false;
   MSPLIM = 0;
   PSPLIM = 0;
+  /** TIMER0, whose TIMERAWH/TIMERAWL (0x400b0024/28) jitRead32 reads without the bus dispatch (set by RP2350). */
+  rawTimer: { readRawHigh(): number; readRawLow(): number } | null = null;
   /** Local exclusive monitor (LDREX/STREX). */
   private exclusive = false;
 
@@ -453,6 +455,10 @@ export class CortexM33Core extends CortexM0Core {
 
   /** JIT support: read32 with its extra cycles (unaligned access) added to `cycles`. */
   jitRead32(addr: number) {
+    if (this.rawTimer !== null) {
+      if (addr === 0x400b0028) return this.rawTimer.readRawLow();
+      if (addr === 0x400b0024) return this.rawTimer.readRawHigh();
+    }
     const c = this.cyc;
     const v = this.read32(addr);
     this.cycles += this.cyc - c;

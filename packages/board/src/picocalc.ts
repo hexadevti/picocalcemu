@@ -264,16 +264,24 @@ export class PicoCalc {
         clock.tick((cycles - done) * cycleNanos);
         return cycles;
       }
-      // Re-evaluated every quantum: PIO state only changes via register writes.
-      const active = this.activePios;
-      active.length = 0;
-      let pioFine = false;
-      for (const pio of pios) {
-        if (!pio.needsStepping) continue;
-        active.push(pio);
-        pioFine ||= pio.needsFineStepping;
+      // PIO setup only changes through register writes (RPPIO.writes), or while a machine is
+      // stepped instruction by instruction (pioFine): re-evaluate only then.
+      let writes = 0;
+      for (let i = 0; i < pios.length; i++) writes += pios[i].writes;
+      if (writes !== this.pioWrites || this.pioFine) {
+        this.pioWrites = writes;
+        const active = this.activePios;
+        active.length = 0;
+        let fine = false;
+        for (const pio of pios) {
+          if (!pio.needsStepping) continue;
+          active.push(pio);
+          fine ||= pio.needsFineStepping;
+        }
+        this.pioFine = fine;
       }
-      const pioActive = active.length > 0;
+      const pioFine = this.pioFine;
+      const pioActive = this.activePios.length > 0;
       const core1Runs = !mcu.core1Off && !core1.waiting;
       if (core0.waiting && !core1Runs) {
         // Both cores asleep: jump to the next timer event.
@@ -319,8 +327,12 @@ export class PicoCalc {
     return done;
   }
 
-  /** The PIO blocks that run code this quantum (filled in by the run loop). */
+  /** The PIO blocks that run code (kept by the run loop). */
   private readonly activePios: RPPIO[] = [];
+  /** Sum of RPPIO.writes when activePios / pioFine were last evaluated. */
+  private pioWrites = -1;
+  /** Some active PIO machine must be stepped cycle by cycle. */
+  private pioFine = false;
 
   private stepPios(cycles: number) {
     for (const pio of this.activePios) pio.stepCycles(cycles);
@@ -492,6 +504,25 @@ export class PicoCalc {
    */
   private wirePio() {
     const { mcu, lcd } = this;
+    if (this.module.boardPsram) {
+      // Firmware that resets the board PSRAM and reads its ID by bit-banging the pins before a
+      // PIO program takes them over (pico-386): a GPIO-level model of the chip's SPI side.
+      const cs = mcu.gpio[PIN.PSRAM_CS];
+      const sck = mcu.gpio[PIN.PSRAM_SCK];
+      const mosi = mcu.gpio[PIN.PSRAM_MOSI];
+      const miso = mcu.gpio[PIN.PSRAM_MISO];
+      cs.addListener((state, old) => {
+        if ((state === GPIOPinState.Low) !== (old === GPIOPinState.Low)) {
+          this.psram.gpioSelect(state === GPIOPinState.Low);
+          miso.setInputValue(false);
+        }
+      });
+      sck.addListener((state, old) => {
+        if (state === GPIOPinState.High && old === GPIOPinState.Low && cs.value === GPIOPinState.Low) {
+          miso.setInputValue(this.psram.gpioClockRise(mosi.value === GPIOPinState.High));
+        }
+      });
+    }
     const lcdOut = new PioSpiOut((value) => {
       if (mcu.gpio[PIN.LCD_CS].value === GPIOPinState.Low) {
         lcd.transfer(value, mcu.gpio[PIN.LCD_DC].value !== GPIOPinState.Low);

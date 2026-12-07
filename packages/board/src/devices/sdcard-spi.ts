@@ -373,6 +373,33 @@ export class SdCardSpi implements SpiDevice {
           return;
         }
         break;
+      case 51: // ACMD51 SEND_SCR: SD spec 3.0x, SDHC security, 1- and 4-bit bus
+        if (app) {
+          this.respond(r1);
+          this.out[this.outLen++] = 0xff;
+          this.appendBlock(new Uint8Array([0x02, 0x35, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00]));
+          return;
+        }
+        break;
+      case 6: {
+        // SWITCH_FUNC: 64-byte status. Only function 0 (default speed) and 1 (high speed) of
+        // group 1 are supported; a set (mode 1) is accepted but changes nothing here.
+        if (app) {
+          this.respond(r1); // ACMD6 SET_BUS_WIDTH (SD mode only)
+          return;
+        }
+        const st = new Uint8Array(64);
+        st[0] = 0x00;
+        st[1] = 0x64; // max current 100 mA
+        st[12] = 0x80;
+        st[13] = 0x03; // group 1 supports functions 0 and 1
+        const fn = arg & 0xf;
+        st[16] = fn === 0xf ? 0 : fn <= 1 ? fn : 0xf; // group 1 result (0xf: not supported)
+        this.respond(r1);
+        this.out[this.outLen++] = 0xff;
+        this.appendBlock(st);
+        return;
+      }
       case 55: // APP_CMD
         this.appCmd = true;
         this.respond(r1);

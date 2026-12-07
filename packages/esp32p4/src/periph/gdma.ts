@@ -1,8 +1,8 @@
 import type { Bus } from '../bus.js';
 import type { Regs } from '../regs.js';
 
-/** Peripheral selector values (soc/gdma_channel.h): SPI on the AXI DMA, I2S on the AHB DMA. */
-export const DMA_PERI = { SPI2: 1, SPI3: 2, I2S0: 3, I2S1: 4, I2S2: 5 } as const;
+/** Peripheral selector values (soc/gdma_channel.h): SPI and SHA on the AXI DMA, I2S on the AHB DMA. */
+export const DMA_PERI = { SPI2: 1, SPI3: 2, I2S0: 3, I2S1: 4, I2S2: 5, SHA: 5 } as const;
 
 const DW0_OWNER = 1 << 31;
 const DW0_SUC_EOF = 1 << 30;
@@ -12,7 +12,7 @@ const INT = { DONE: 1 << 0, EOF: 1 << 1, TOTAL_EOF: 1 << 3 } as const;
 export interface GdmaLayout {
   int(k: number, out: boolean): number;
   conf0(k: number, out: boolean): number;
-  /** The control register with STOP (bit 0) and START (bit 1). */
+  /** The link control register: STOP/START at bits 0/1 (OUT) or 1/2 (IN). */
   link(k: number, out: boolean): number;
   /** The first descriptor's address. */
   addr(k: number, out: boolean): number;
@@ -63,10 +63,13 @@ export class Gdma {
       for (const out of [false, true]) {
         const idx = (out ? 3 : 0) + k;
         const lk = L.link(k, out);
+        // OUT: STOP bit 0, START bit 1, RESTART bit 2. IN: AUTO_RET bit 0 (a setting), then
+        // STOP bit 1, START bit 2, RESTART bit 3.
+        const sh = out ? 0 : 1;
         r.onWrite(lk, (v) => {
-          r.set(lk, v & ~0x7);
-          if (v & 1) this.link[idx] = 0; // stop
-          if (v & 2) this.link[idx] = r.get(L.addr(k, out)) & ~3; // start
+          r.set(lk, v & ~(0x7 << sh));
+          if (v & (1 << sh)) this.link[idx] = 0; // stop
+          if (v & (2 << sh)) this.link[idx] = r.get(L.addr(k, out)) & ~3; // start
         });
         r.onWrite(L.conf0(k, out), (v) => {
           if (v & 1) this.link[idx] = 0; // reset

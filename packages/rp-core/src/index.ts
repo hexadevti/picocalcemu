@@ -45,6 +45,6 @@ export { CortexM33Core, type Coprocessor } from './cortex-m33-core.js';
 export { DCP } from './dcp.js';
 export { RPSIO2 } from './sio2.js';
 export { RPPPBM33 } from './peripherals/ppb-m33.js';
-export { RPQMI, RPBootRAM, type QmiDevice } from './peripherals/rp2350-misc.js';
+export { RPQMI, QmiPsram, RPBootRAM, type QmiDevice } from './peripherals/rp2350-misc.js';
 export { M0Jit } from './jit/m0-jit.js';
 export { M33Jit } from './jit/m33-jit.js';

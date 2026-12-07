@@ -96,6 +96,20 @@ export class RPTimer extends BasePeripheral implements Peripheral {
     this.rp2040.idlePoll(1000 - (this.clock.nanos % 1000));
   }
 
+  /** TIMERAWH, also read directly by CortexM33Core.jitRead32. */
+  readRawHigh() {
+    const time = this.clock.nanos / 1000;
+    this.idlePoll();
+    return Math.floor(time / 2 ** 32);
+  }
+
+  /** TIMERAWL, also read directly by CortexM33Core.jitRead32 (firmware polls it ~1.5M times/s). */
+  readRawLow() {
+    const time = this.clock.nanos / 1000;
+    this.idlePoll();
+    return time >>> 0;
+  }
+
   readUint32(offset: number) {
     const time = this.clock.nanos / 1000;
     const mapped = this.map(offset);
@@ -112,12 +126,10 @@ export class RPTimer extends BasePeripheral implements Peripheral {
         return time >>> 0;
 
       case TIMERAWH:
-        this.idlePoll();
-        return Math.floor(time / 2 ** 32);
+        return this.readRawHigh();
 
       case TIMERAWL:
-        this.idlePoll();
-        return time >>> 0;
+        return this.readRawLow();
 
       case ALARM0:
         return this.alarms[0].targetMicros;

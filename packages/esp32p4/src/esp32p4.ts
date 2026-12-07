@@ -12,6 +12,7 @@ import { I2cController } from './periph/i2c.js';
 import { Gpio } from './periph/gpio.js';
 import { AHB_LAYOUT, DMA_PERI, Gdma } from './periph/gdma.js';
 import { I2s } from './periph/i2s.js';
+import { Sha } from './periph/sha.js';
 import { GpSpi } from './periph/gpspi.js';
 
 export const MB = 1 << 20;
@@ -49,6 +50,7 @@ export const BASE = {
   FLASH_SPI0: 0x5008c000,
   PSRAM_MSPI0: 0x5008e000,
   PSRAM_MSPI1: 0x5008f000,
+  SHA: 0x50091000,
   TIMG0: 0x500c2000,
   TIMG1: 0x500c3000,
   I2C0: 0x500c4000,
@@ -224,6 +226,7 @@ export class Esp32P4 {
     this.i2s0 = new I2s(this.block(BASE.I2S0), this.ahbDma, DMA_PERI.I2S0, CPU_HZ, (dt, fn) =>
       this.schedule(this.now + dt, fn),
     );
+    new Sha(this.block(BASE.SHA), (max) => this.gdma.txPull(DMA_PERI.SHA, max));
     this.initUsbSerialJtag();
     this.initSystem();
     const lpSys = this.block(BASE.LP_SYS);
@@ -308,6 +311,10 @@ export class Esp32P4 {
     lp.set(0x40, ((40e6 >> 12) & 0xffff) * 0x10001); // STORE5: APB Hz >> 12, stored twice
     lp.set(0x44, 1); // STORE6: reset cause = power-on
     this.bus.write32(0x4ffbff90, 40); // ROM s_ticks_per_us (XTAL until the app raises the clock)
+    // g_rom_flashchip.chip_size, which the bootloader sets from its image header: IDF caps the
+    // detected flash size to it, and the ROM's default (2 MB) puts later partitions out of range.
+    const legacy = this.bus.read32(0x4ffbffe8) >>> 0; // rom_spiflash_legacy_data
+    if (legacy) this.bus.write32(legacy + 4, this.flash.size);
     const h = this.harts[0];
     h.reset(entry);
     h.x[2] = 0x4ffbcfc0; // the ROM's (and bootloader's) stack

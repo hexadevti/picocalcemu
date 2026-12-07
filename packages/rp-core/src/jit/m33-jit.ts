@@ -505,6 +505,9 @@ class Gen {
   links = 0;
   /** Side exits emitted so far: each has a taken counter (see M33Jit.sideExit). */
   sides = 0;
+  /** Some exit breaks to the shared direct (XH) or BX (XB) exit tail at the end of the block. */
+  tailH = false;
+  tailB = false;
 
   constructor(
     readonly sramLen: number,
@@ -540,33 +543,33 @@ class Gen {
   resync() {
     return `x = core.cycles - c0 - ${this.k};`;
   }
-  exit(pcExpr: string, cycles: number, extra = '') {
+  /** Leaves for `pcExpr`; `computed` (a target that varies) also chains to any compiled block. */
+  exit(pcExpr: string, cycles: number, extra = '', computed = false) {
     const k = this.k + cycles;
-    return `${WB} core.cycles = c0 + x + ${k}; R[15] = ${pcExpr};${extra} ${chain(this.links++, `x + ${k}`)} return x + ${k};`;
+    if (!extra && !computed) {
+      // A fixed target: the shared tail writes back, links and returns (keeps blocks small).
+      this.tailH = true;
+      return `ek = ${k}; ep = ${pcExpr}; el = ${this.links++}; break XH;`;
+    }
+    const ch = (computed ? chainInd : chain)(this.links++, `x + ${k}`);
+    return `${WB} core.cycles = c0 + x + ${k}; R[15] = ${pcExpr};${extra} ${ch} return x + ${k};`;
   }
   /** Leaves through BXWritePC (which handles exception returns and charges the branch). */
   exitBX(val: string, cycles: number) {
-    return (
-      `${WB} core.cycles = c0 + x + ${this.k + cycles}; core.jitBX(${val} >>> 0); ` +
-      `{ const xc = core.cycles - c0; ${chainInd(this.links++, 'xc')} return xc; }`
-    );
+    this.tailB = true;
+    return `ev = ${val}; ek = ${this.k + cycles}; el = ${this.links++}; break XB;`;
   }
 
   /** Loads into `v` (int32); `signed` sign-extends narrow loads. */
   load(size: 1 | 2 | 4, addr: string, signed = false) {
     const lim = this.sramLen - size + 1;
-    const flim = this.flashLen - size + 1;
     const get = size === 4 ? 'getInt32(o, true)' : size === 2 ? 'getUint16(o, true)' : 'getUint8(o)';
-    const slow =
-      size === 4 ? 'core.jitRead32(a >>> 0) | 0' : size === 2 ? 'core.read16(a >>> 0)' : 'core.read8(a >>> 0)';
     const al = size === 4 ? '(a & 3) === 0 && ' : '';
+    // SRAM inline; flash and the bus in jit.ldN (see M33Jit.ld32).
     this.emit(
       `a = (${addr}) | 0;` +
         `if (${al}(o = (a - ${RAM_START_ADDRESS}) >>> 0) < ${lim}) v = S.${get};` +
-        (this.flashLen
-          ? `else if (${al}(o = (a - ${FLASH_START_ADDRESS}) >>> 0) < ${flim}) { ${this.flashShift ? `o += ${this.flashShift}; ` : ''}v = F.${get}; }`
-          : '') +
-        `else { ${this.sync()}${this.spin ? ' core.spinIo++;' : ''} v = ${slow}; ${this.resync()} }`,
+        `else { v = jit.ld${size * 8}(core, a, c0 + x + ${this.k}, ${this.spin ? 1 : 0}); ${this.resync()} }`,
     );
     if (signed && size === 2) this.emit(`v = (v << 16) >> 16;`);
     if (signed && size === 1) this.emit(`v = (v << 24) >> 24;`);
@@ -588,7 +591,7 @@ class Gen {
     this.emit(
       `a = (${addr}) | 0;` +
         `if ((o = (a - ${RAM_START_ADDRESS}) >>> 0) < ${lim}) { ${changed}${set}; if (P[o >>> 8] !== 0) jit.written(o, ${size}); }` +
-        `else { ${this.sync()}${this.spin ? ' core.spinIo++;' : ''} core.write${size * 8}(a >>> 0, ${val}); ${this.resync()} }`,
+        `else { jit.st${size * 8}(core, a, ${val}, c0 + x + ${this.k}, ${this.spin ? 1 : 0}); ${this.resync()} }`,
     );
   }
 
@@ -724,13 +727,58 @@ export class M33Jit extends M0Jit {
   }
 
   /** Instructions in one block, counting both sides of followed conditional branches. */
-  static treeInsns = 192;
+  static treeInsns = 128;
   /** Taken sides of conditional branches compiled into one block (besides hot ones). */
   static treeBranches = 12;
   /** Times a side exit is taken before the blocks that leave through it compile it in. */
   static sideHot = 256;
   /** Recompiles of one block start for hot side exits. */
   static maxRetires = 8;
+
+  /*
+   * Slow paths of compiled loads and stores (out of line, to keep blocks small): the XIP flash
+   * window directly, else the bus with core.cycles at `cyc`; `spin` counts the access in
+   * core.spinIo. Loads return int32; the block resyncs its cycle count from core.cycles.
+   */
+  ld32(core: CortexM33Core, a: number, cyc: number, spin: number) {
+    core.cycles = cyc;
+    const q = this.rp.qmi;
+    const o = (a - FLASH_START_ADDRESS) >>> 0;
+    if ((a & 3) === 0 && o < q.directLimit - 3) return this.flashView.getInt32(o + q.directShift, true);
+    core.spinIo += spin;
+    return core.jitRead32(a >>> 0) | 0;
+  }
+  ld16(core: CortexM33Core, a: number, cyc: number, spin: number) {
+    core.cycles = cyc;
+    const q = this.rp.qmi;
+    const o = (a - FLASH_START_ADDRESS) >>> 0;
+    if (o < q.directLimit - 1) return this.flashView.getUint16(o + q.directShift, true);
+    core.spinIo += spin;
+    return core.read16(a >>> 0);
+  }
+  ld8(core: CortexM33Core, a: number, cyc: number, spin: number) {
+    core.cycles = cyc;
+    const q = this.rp.qmi;
+    const o = (a - FLASH_START_ADDRESS) >>> 0;
+    if (o < q.directLimit) return this.flashView.getUint8(o + q.directShift);
+    core.spinIo += spin;
+    return core.read8(a >>> 0);
+  }
+  st32(core: CortexM33Core, a: number, v: number, cyc: number, spin: number) {
+    core.cycles = cyc;
+    core.spinIo += spin;
+    core.write32(a >>> 0, v);
+  }
+  st16(core: CortexM33Core, a: number, v: number, cyc: number, spin: number) {
+    core.cycles = cyc;
+    core.spinIo += spin;
+    core.write16(a >>> 0, v);
+  }
+  st8(core: CortexM33Core, a: number, v: number, cyc: number, spin: number) {
+    core.cycles = cyc;
+    core.spinIo += spin;
+    core.write8(a >>> 0, v);
+  }
 
   /** Branches whose taken side runs often: compiled first, past treeBranches. Value: serial. */
   private readonly hotSides = new Map<number, number>();
@@ -1030,6 +1078,14 @@ export class M33Jit extends M0Jit {
         : '';
     const fill = (s: string) =>
       s.split(SPIN).join(spin).split(WB).join(wb).split(RL).join(rl).replace(CHAIN, link);
+    // The shared exit tails: every path of the body ends in a return or a break to one of them.
+    const tailH = g.tailH
+      ? `\n}\n${wb} core.cycles = c0 + x + ek; R[15] = ep; ${link('', 'H', 'el', 'x + ek')} return x + ek;`
+      : '';
+    const tailB = g.tailB
+      ? `\n}\n${wb} core.cycles = c0 + x + ek; core.jitBX(ev >>> 0); ` +
+        `{ const xc = core.cycles - c0; ${link('', 'I', 'el', 'xc')} return xc; }`
+      : '';
     const src =
       `'use strict';\n` +
       (linked && g.links ? `const L = [${'null, '.repeat(g.links)}];\n` : '') +
@@ -1040,9 +1096,14 @@ export class M33Jit extends M0Jit {
       (regs.length ? `let ${regs.map((r) => `r${r} = R[${r}] | 0`).join(', ')};\n` : '') +
       (flagsUsed.length ? `let ${flagsUsed.map((f) => `${f} = core.${f}`).join(', ')};\n` : '') +
       (g.fp ? `const fs = core.s, ff = core.sf; let fa = 0, fb = 0, ft = 0, fq = 0;\n` : '') +
+      (g.tailH || g.tailB ? `let ek = 0, ep = 0, el = 0, ev = 0;\n` : '') +
+      (g.tailB ? `XB: {\n` : '') +
+      (g.tailH ? `XH: {\n` : '') +
       (selfLoop ? `for (;;) {\n` : '') +
       fill(code) +
       (selfLoop ? `\n}` : '') +
+      tailH +
+      tailB +
       `\n};`;
     this.onCompile?.(start, src);
     const factory = new Function('jit', 'S', 'F', 'P', 'B', 'M', 'X', src);
@@ -1340,7 +1401,7 @@ export class M33Jit extends M0Jit {
       case 'blx':
         g.emit(`v = ${reg(g, (hw1 >>> 3) & 0xf, pc)};`);
         g.w(14, String((pc + 2) | 1));
-        g.emit(g.exit('(v & ~1) >>> 0', 2));
+        g.emit(g.exit('(v & ~1) >>> 0', 2, '', true));
         return;
       case 'pop':
       case 'ldmpc': {
@@ -1362,7 +1423,7 @@ export class M33Jit extends M0Jit {
         const base = reg(g, Rn, pc);
         if (h) g.load(2, `${base} + (${reg(g, Rm, pc)} << 1)`);
         else g.load(1, `${base} + ${reg(g, Rm, pc)}`);
-        g.emit(g.exit(`(${pc + 4} + 2 * v) >>> 0`, 3));
+        g.emit(g.exit(`(${pc + 4} + 2 * v) >>> 0`, 3, '', true));
         return;
       }
     }

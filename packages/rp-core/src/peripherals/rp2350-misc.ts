@@ -260,6 +260,38 @@ export interface QmiDevice {
   deselect(): void;
 }
 
+/**
+ * The control side of an APS6404-class QSPI PSRAM on QMI CS1 (its contents are served through
+ * the XIP window by the RP2350 class). Direct mode only needs the read ID (0x9F: 3 address bytes,
+ * then MF 0x0D, KGD 0x5D and an EID whose top 3 bits give the density); mode switches and resets
+ * are accepted and ignored.
+ */
+export class QmiPsram implements QmiDevice {
+  private count = 0;
+  private cmd = -1;
+  private readonly id: number[];
+
+  constructor(size: number) {
+    const density = size >= 8 * 1024 * 1024 ? 2 : size >= 4 * 1024 * 1024 ? 1 : 0;
+    this.id = [0x0d, 0x5d, (density << 5) | 0x06];
+  }
+
+  transfer(value: number) {
+    const i = this.count++;
+    if (i === 0) {
+      this.cmd = value & 0xff;
+      return 0xff;
+    }
+    if (this.cmd === 0x9f && i >= 4) return this.id[(i - 4) % this.id.length];
+    return 0xff;
+  }
+
+  deselect() {
+    this.count = 0;
+    this.cmd = -1;
+  }
+}
+
 const DIRECT_CSR = 0x00;
 const DIRECT_TX = 0x04;
 const DIRECT_RX = 0x08;

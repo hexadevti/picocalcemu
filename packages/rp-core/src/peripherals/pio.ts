@@ -1121,6 +1121,16 @@ export class RPPIO extends BasePeripheral implements Peripheral {
   ];
 
   stopped = true;
+  /**
+   * picocalcemu: counts register writes (and stop()). State machine setup only changes through
+   * them, or by stepping a machine instruction by instruction, so callers cache per-machine checks
+   * against it.
+   */
+  writes = 0;
+  /** picocalcemu: stepCycles' split of the running machines, valid while `writes` is unchanged. */
+  private stepKey = -1;
+  private readonly fastMachines: StateMachine[] = [];
+  private readonly slowMachines: StateMachine[] = [];
   /** picocalcemu: when true, PIO does not schedule itself; call stepCycles() from the CPU loop. */
   syncMode = false;
   fdebug = 0;
@@ -1286,6 +1296,7 @@ export class RPPIO extends BasePeripheral implements Peripheral {
   }
 
   writeUint32(offset: number, value: number) {
+    this.writes++;
     if (this.v1) {
       const mapped = this.v1Offset(offset, true, value);
       if (typeof mapped !== 'number') return;
@@ -1485,13 +1496,20 @@ export class RPPIO extends BasePeripheral implements Peripheral {
   /** picocalcemu: advance all state machines by `cycles` system clock cycles (sync mode). */
   stepCycles(cycles: number) {
     if (this.stopped) return;
-    let slow: StateMachine[] | null = null;
-    for (const m of this.machines) {
-      if (!m.enabled || m.hle) continue;
-      if (m.isCycleCounter) m.fastCount(cycles);
-      else (slow ??= []).push(m);
+    const fast = this.fastMachines;
+    const slow = this.slowMachines;
+    // A cycle counter stays one while only fastCount runs it; a stepped machine may change.
+    if (this.stepKey !== this.writes || slow.length > 0) {
+      this.stepKey = this.writes;
+      fast.length = 0;
+      slow.length = 0;
+      for (const m of this.machines) {
+        if (!m.enabled || m.hle) continue;
+        (m.isCycleCounter ? fast : slow).push(m);
+      }
     }
-    if (!slow) return;
+    for (let i = 0; i < fast.length; i++) fast[i].fastCount(cycles);
+    if (slow.length === 0) return;
     for (let i = 0; i < cycles && !this.stopped; i++) {
       for (const m of slow) m.step();
       this.checkChangedPins();
@@ -1508,6 +1526,7 @@ export class RPPIO extends BasePeripheral implements Peripheral {
   }
 
   stop() {
+    this.writes++;
     for (const machine of this.machines) {
       machine.enabled = false;
     }

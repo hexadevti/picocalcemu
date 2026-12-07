@@ -5,7 +5,7 @@
  */
 import type { FatEntry } from '@picocalc/storage';
 import type { CardInfo, FromWorker, FsOp, FsResult, ToWorker } from './protocol';
-import { cleanName, extOf, FOLDERS, HEAD_BYTES, joinPath, MAX_UPLOAD, routeUpload, SNIFFED } from './routing';
+import { cleanName, extOf, FOLDERS, joinPath, MAX_UPLOAD, routeUpload, SNIFFED } from './routing';
 
 const PIECE = 4 * 1024 * 1024;
 const RECV_IDLE_MS = 10 * 60 * 1000;
@@ -50,20 +50,12 @@ export function createCardUi(send: Send, log: (text: string) => void) {
   const infoEl = $<HTMLSpanElement>('card-info');
   const statusEl = $<HTMLDivElement>('card-status');
   const sdLed = $<HTMLSpanElement>('sd-led');
-  const folderSel = $<HTMLSelectElement>('card-folder');
   const uploadIn = $<HTMLInputElement>('card-upload');
   const recvBtn = $<HTMLButtonElement>('card-recv');
   const recvBox = $<HTMLDivElement>('recv');
 
   let cwd = '';
   let info: CardInfo | null = null;
-
-  for (const f of ['auto', ...FOLDERS]) {
-    const o = document.createElement('option');
-    o.value = f;
-    o.textContent = f === 'auto' ? 'auto (by file type)' : f ? `${f}/` : '/ (root)';
-    folderSel.append(o);
-  }
 
   const setStatus = (text: string) => (statusEl.textContent = text);
 
@@ -233,33 +225,25 @@ export function createCardUi(send: Send, log: (text: string) => void) {
     await fs({ op: 'close', handle });
   }
 
-  async function folderFor(file: File) {
-    if (folderSel.value !== 'auto') return folderSel.value;
-    const head = SNIFFED.has(extOf(file.name)) ? new Uint8Array(await file.slice(0, HEAD_BYTES).arrayBuffer()) : undefined;
-    return routeUpload(file.name, head);
-  }
-
+  /** Uploads files into the card folder open in the file browser. */
   async function upload(files: File[]) {
     let ok = 0;
-    let last = '';
+    const folder = cwd;
     for (const f of files) {
       const name = cleanName(f.name);
       if (!name) continue;
-      const folder = await folderFor(f);
       const path = joinPath(folder, name);
       setStatus(`Uploading ${path}…`);
       try {
         await writeFile(path, f, (p) => setStatus(`Uploading ${path} ${p}%`));
         ok++;
-        last = folder;
       } catch (e) {
         setStatus(`${name}: ${(e as Error).message}`);
         log(`[sd] upload of ${name} failed: ${(e as Error).message}\n`);
       }
     }
     if (ok) {
-      setStatus(`Saved ${ok} file${ok > 1 ? 's' : ''} to ${last ? `${last}/` : 'the card root'}`);
-      cwd = last;
+      setStatus(`Saved ${ok} file${ok > 1 ? 's' : ''} to ${folder ? `${folder}/` : 'the card root'}`);
     }
     refresh();
   }
@@ -275,7 +259,13 @@ export function createCardUi(send: Send, log: (text: string) => void) {
    * Copies a tree into the card folder `base`, keeping the relative paths. Files whose card copy
    * has the same size and is not older are skipped when `skipUnchanged` is set (folder sync).
    */
-  async function uploadTree(tree: TreeItem[], base: string, label: string, skipUnchanged = false) {
+  async function uploadTree(
+    tree: TreeItem[],
+    base: string,
+    label: string,
+    skipUnchanged = false,
+    onProgress?: (n: number, total: number) => void,
+  ) {
     let ok = 0;
     let skipped = 0;
     let failed = 0;
@@ -292,6 +282,7 @@ export function createCardUi(send: Send, log: (text: string) => void) {
         }
         const file = await item.file();
         n++;
+        onProgress?.(n, total);
         if (skipUnchanged) {
           const old = await fs<FatEntry | null>({ op: 'stat', path }).catch(() => null);
           // FAT keeps time in 2 s steps, so allow that much slack.
@@ -325,57 +316,392 @@ export function createCardUi(send: Send, log: (text: string) => void) {
     void uploadTree(tree, cwd, 'Copying folder');
   });
 
-  // "Sync PC folder…": remembers a folder picked with the File System Access API; each sync copies
-  // new and changed files from it into a same-named folder on the card (PC → card only).
+  // "Sync PC folder…": links a PC folder (File System Access API) with the card folder open when it
+  // was picked, and syncs both ways: files missing on one side are copied there (so an empty PC
+  // folder receives the whole card folder), a file changed on one side replaces the other copy, and
+  // a file or folder deleted on one side since the last sync is deleted on the other (unless that
+  // copy was changed meanwhile: then it is copied back). The link and what the last sync saw are
+  // kept in IndexedDB, so deletions are still recognised after a reload.
   const syncBtn = $<HTMLButtonElement>('card-sync');
   const syncAgain = $<HTMLButtonElement>('card-sync-again');
   const syncForget = $<HTMLButtonElement>('card-sync-forget');
-  let synced: { dir: FileSystemDirectoryHandle; base: string } | null = null;
+  /** Per file (lower-case card path relative to base): sizes and times both sides had after the last sync. */
+  type SyncMark = { size: number; pc: number; card: number };
+  /** `last`: the outcome of the last sync (shown again after a reload). */
+  /**
+   * `fails`: files the last attempt could not copy or delete (key → what both sides looked like
+   * then). Auto sync leaves them alone until one side changes; a clicked sync tries them again.
+   * Kept for the session only.
+   */
+  type SyncLink = {
+    dir: FileSystemDirectoryHandle;
+    base: string;
+    marks: Map<string, SyncMark>;
+    dirs: Set<string>;
+    last?: SyncResult;
+    fails?: Map<string, string>;
+  };
+  let synced: SyncLink | null = null;
+  let syncing = false;
   const canPickDir = 'showDirectoryPicker' in window;
   if (!canPickDir) {
     syncBtn.disabled = true;
-    syncBtn.title = 'Needs a Chromium-based browser (File System Access API); use "Upload folder…" instead';
+    syncBtn.title = 'Needs Chrome or Edge (File System Access API); use "Upload folder…" instead';
   }
-  function showSynced() {
-    syncAgain.hidden = syncForget.hidden = !synced;
-    syncAgain.textContent = synced ? `⟳ Sync ${synced.dir.name}` : '';
-    syncAgain.title = synced ? `Copy new and changed files from the PC folder ${synced.dir.name} to SD:/${synced.base}` : '';
-  }
-  async function runSync() {
+  function showSynced(progress?: string) {
+    syncAgain.hidden = syncForget.hidden = autoLabel.hidden = !synced;
+    syncBtn.disabled = syncing || !canPickDir;
+    syncAgain.disabled = syncForget.disabled = syncing;
+    syncAgain.classList.toggle('syncing', syncing);
     if (!synced) return;
-    const { dir, base } = synced;
-    const perm = await (dir as SyncableDir).requestPermission?.({ mode: 'read' });
-    if (perm && perm !== 'granted') {
-      setStatus('No permission to read the PC folder.');
-      return;
-    }
-    setStatus(`Scanning ${dir.name}…`);
-    const tree: TreeItem[] = [];
-    await walkHandle(dir, '', tree);
-    await uploadTree(tree, base, `Syncing ${dir.name}`, true);
+    syncAgain.textContent = syncing
+      ? `⟳ Syncing ${synced.dir.name}${progress ? ` ${progress}` : ''}…`
+      : needsClick
+        ? `⟳ Sync ${synced.dir.name} (click to allow)`
+        : `⟳ Sync ${synced.dir.name}`;
+    syncAgain.title = `Sync the PC folder ${synced.dir.name} with SD:/${synced.base} both ways (new, changed and deleted files)`;
   }
+
+  /** Every file and folder under the card folder `base`, keyed by lower-case relative path. */
+  async function scanCard(base: string, rel: string, files: Map<string, { rel: string; e: FatEntry }>, dirs: Map<string, string>) {
+    let entries: FatEntry[];
+    try {
+      entries = await fs<FatEntry[]>({ op: 'list', path: base ? (rel ? `${base}/${rel}` : base) : rel });
+    } catch (e) {
+      // Only a linked folder that does not exist yet reads as empty; any other failure (no card,
+      // unreadable FAT) must stop the sync, or every file would look deleted on the card.
+      if (!rel && (e as FsError).code === 'ENOENT') return;
+      throw e;
+    }
+    for (const e of entries) {
+      if (e.name === '.' || e.name === '..' || e.name.startsWith('.')) continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.dir) {
+        dirs.set(r.toLowerCase(), r);
+        await scanCard(base, r, files, dirs);
+      } else files.set(r.toLowerCase(), { rel: r, e });
+    }
+  }
+
+  async function pcDirFor(root: FileSystemDirectoryHandle, rel: string) {
+    let d = root;
+    for (const part of rel.split('/').filter(Boolean)) d = await d.getDirectoryHandle(part, { create: true });
+    return d;
+  }
+
+  /** Copies a card file into the PC folder; returns the PC copy's time. */
+  async function cardToPc(root: FileSystemDirectoryHandle, cardPath: string, rel: string, size: number, onPct: (p: number) => void) {
+    const slash = rel.lastIndexOf('/');
+    const d = await pcDirFor(root, slash < 0 ? '' : rel.slice(0, slash));
+    const fh = await d.getFileHandle(rel.slice(slash + 1), { create: true });
+    const w = await (fh as FileSystemFileHandle & { createWritable(): Promise<FileSystemWritableFileStream> }).createWritable();
+    try {
+      for (let pos = 0; pos < size; pos += PIECE) {
+        await w.write(await fs<ArrayBuffer>({ op: 'read', path: cardPath, pos, len: Math.min(PIECE, size - pos) }));
+        onPct(Math.floor((100 * Math.min(size, pos + PIECE)) / Math.max(1, size)));
+      }
+      await w.close();
+    } catch (e) {
+      await w.abort().catch(() => {});
+      throw e;
+    }
+    return (await fh.getFile()).lastModified;
+  }
+
+  async function removePc(root: FileSystemDirectoryHandle, rel: string) {
+    const slash = rel.lastIndexOf('/');
+    let d = root;
+    for (const part of (slash < 0 ? '' : rel.slice(0, slash)).split('/').filter(Boolean)) d = await d.getDirectoryHandle(part);
+    await d.removeEntry(rel.slice(slash + 1));
+  }
+
+  type Plan = { k: string; dirn: 'toCard' | 'toPc' | 'delCard' | 'delPc' | null; pc?: { rel: string; file: File }; card?: { rel: string; e: FatEntry } };
+
+  /** Syncs the linked folders. `auto`: started by the watcher, so it stays quiet when nothing changed. */
+  async function runSync(auto = false) {
+    if (!synced || syncing) return;
+    const link = synced;
+    const { dir, base, marks } = link;
+    const d = dir as SyncableDir;
+    if (auto) {
+      // No user gesture here, so permission can only be checked, not asked for.
+      if ((await d.queryPermission?.({ mode: 'readwrite' })) !== 'granted') {
+        if (!needsClick) {
+          needsClick = true;
+          showSynced();
+        }
+        return;
+      }
+    } else {
+      const perm = await d.requestPermission?.({ mode: 'readwrite' });
+      if (perm && perm !== 'granted') {
+        setStatus('No permission to read and write the PC folder.');
+        return;
+      }
+    }
+    needsClick = false;
+    syncing = true;
+    let shown = false; // the "syncing" look is only switched on once there is work (auto mode)
+    const busy = (progress?: string) => {
+      shown = true;
+      showSynced(progress);
+    };
+    if (!auto) {
+      busy();
+      setStatus(`Scanning ${dir.name} and SD:/${base}…`);
+    }
+    let toCard = 0;
+    let toPc = 0;
+    let delCard = 0;
+    let delPc = 0;
+    let same = 0;
+    let failed = 0;
+    try {
+      const pcItems: TreeItem[] = [];
+      await walkHandle(dir, '', pcItems);
+      const pcFiles = new Map<string, { rel: string; file: File }>();
+      const pcDirs = new Map<string, string>();
+      for (const it of pcItems) {
+        const rel = cleanRel(it.rel);
+        if (!rel) continue;
+        if (it.file) pcFiles.set(rel.toLowerCase(), { rel, file: await it.file() });
+        else pcDirs.set(rel.toLowerCase(), rel);
+      }
+      const cardFiles = new Map<string, { rel: string; e: FatEntry }>();
+      const cardDirs = new Map<string, string>();
+      await scanCard(base, '', cardFiles, cardDirs);
+
+      // ---- Plan ----
+      // Folders: one missing on a side was deleted there if the last sync saw it, else it is new.
+      const mkCardDirs: string[] = [];
+      const mkPcDirs: string[] = [];
+      const dropPcDirs: string[] = [];
+      const dropCardDirs: string[] = [];
+      for (const [k, rel] of pcDirs) if (!cardDirs.has(k)) (link.dirs.has(k) ? dropPcDirs : mkCardDirs).push(rel);
+      for (const [k, rel] of cardDirs) if (!pcDirs.has(k)) (link.dirs.has(k) ? dropCardDirs : mkPcDirs).push(rel);
+      const plan: Plan[] = [];
+      for (const k of [...new Set([...pcFiles.keys(), ...cardFiles.keys()])].sort()) {
+        const pc = pcFiles.get(k);
+        const card = cardFiles.get(k);
+        const mark = marks.get(k);
+        let dirn: Plan['dirn'];
+        if (pc && !card) {
+          // Gone from the card: deleted there if the last sync had it and the PC copy is untouched.
+          const untouched = mark && pc.file.size === mark.size && pc.file.lastModified === mark.pc;
+          dirn = untouched ? 'delPc' : 'toCard';
+        } else if (card && !pc) {
+          const untouched = mark && card.e.size === mark.size && card.e.mtime === mark.card;
+          dirn = untouched ? 'delCard' : 'toPc';
+        } else {
+          const p = pc!.file;
+          const c = card!.e;
+          const pcChanged = mark ? p.size !== mark.size || p.lastModified !== mark.pc : true;
+          const cardChanged = mark ? c.size !== mark.size || c.mtime !== mark.card : true;
+          if (!mark && p.size === c.size) dirn = null; // first sync: same size, take it as the same file
+          else if (pcChanged && cardChanged) dirn = p.lastModified >= c.mtime ? 'toCard' : 'toPc';
+          else dirn = pcChanged ? 'toCard' : cardChanged ? 'toPc' : null;
+        }
+        plan.push({ k, dirn, pc, card });
+      }
+      // Files that failed last time and look the same are not retried (and not logged again) by
+      // auto sync: a file too big for the card would otherwise fail every few seconds.
+      const fails = (link.fails ??= new Map());
+      if (!auto) fails.clear();
+      const sig = (x: Plan) => `${x.dirn}:${x.pc?.file.size}:${x.pc?.file.lastModified}:${x.card?.e.size}:${x.card?.e.mtime}`;
+      for (const k of [...fails.keys()]) if (!pcFiles.has(k) && !cardFiles.has(k)) fails.delete(k);
+      const stuck = (x: Plan) => !!x.dirn && fails.get(x.k) === sig(x);
+      const work = plan.filter((x) => x.dirn && !stuck(x));
+      if (!work.length && !mkCardDirs.length && !mkPcDirs.length && !dropPcDirs.length && !dropCardDirs.length) {
+        for (const x of plan) if (!x.dirn) marks.set(x.k, { size: x.pc!.file.size, pc: x.pc!.file.lastModified, card: x.card!.e.mtime });
+        if (!auto) {
+          link.last = { at: Date.now(), auto, summary: `already in sync (${plan.length} files)` };
+          setStatus(syncResultText(link));
+        }
+        return;
+      }
+
+      // Safety: a whole side emptied at once (wrong card, folder moved away) is not taken as
+      // "delete everything on the other side" without asking.
+      const wipeCard = plan.length > 1 && plan.every((x) => x.dirn === 'delCard');
+      const wipePc = plan.length > 1 && plan.every((x) => x.dirn === 'delPc');
+      if (wipeCard || wipePc) {
+        const where = wipeCard ? `SD:/${base || ''}` : `the PC folder ${dir.name}`;
+        const msg = `${wipeCard ? `The PC folder ${dir.name}` : `SD:/${base}`} is now empty. Delete all ${plan.length} files in ${where} too?`;
+        if (auto || !confirm(msg)) {
+          setAuto(false);
+          setStatus(`Sync stopped: ${wipeCard ? `${dir.name}` : `SD:/${base}`} is empty, and that would delete every file in ${where}. Auto sync is off; click ⟳ Sync to decide.`);
+          return;
+        }
+      }
+
+      // ---- Apply ----
+      busy();
+      for (const rel of mkCardDirs) await fs({ op: 'mkdirs', path: joinPath(base, rel) });
+      for (const rel of mkPcDirs) await pcDirFor(dir, rel);
+      if (!auto) cwd = base; // show the linked card folder while it syncs
+      refresh();
+      let n = 0;
+      for (const x of plan) {
+        const { k, dirn, pc, card } = x;
+        if (!dirn) {
+          same++;
+          marks.set(k, { size: pc!.file.size, pc: pc!.file.lastModified, card: card!.e.mtime });
+          continue;
+        }
+        if (stuck(x)) {
+          failed++;
+          continue;
+        }
+        n++;
+        const step = `${n}/${work.length}`;
+        busy(step);
+        const rel = pc?.rel ?? card!.rel;
+        const cardPath = joinPath(base, card?.rel ?? rel);
+        try {
+          switch (dirn) {
+            case 'toCard': {
+              const f = pc!.file;
+              setStatus(`PC → card ${step}: ${rel}`);
+              await writeFile(cardPath, f, (p) => setStatus(`PC → card ${step}: ${rel} ${p}%`));
+              const st = await fs<FatEntry | null>({ op: 'stat', path: cardPath });
+              marks.set(k, { size: f.size, pc: f.lastModified, card: st?.mtime ?? 0 });
+              toCard++;
+              break;
+            }
+            case 'toPc': {
+              const e = card!.e;
+              setStatus(`Card → PC ${step}: ${rel}`);
+              const pcTime = await cardToPc(dir, cardPath, card!.rel, e.size, (p) => setStatus(`Card → PC ${step}: ${rel} ${p}%`));
+              marks.set(k, { size: e.size, pc: pcTime, card: e.mtime });
+              toPc++;
+              break;
+            }
+            case 'delCard':
+              setStatus(`Deleting on card ${step}: ${rel}`);
+              await fs({ op: 'unlink', path: cardPath });
+              marks.delete(k);
+              delCard++;
+              break;
+            case 'delPc':
+              setStatus(`Deleting on PC ${step}: ${rel}`);
+              await removePc(dir, pc!.rel);
+              marks.delete(k);
+              delPc++;
+              break;
+          }
+          fails.delete(k);
+        } catch (e) {
+          failed++;
+          fails.set(k, sig(x));
+          let why = (e as Error).message;
+          // Chrome and Edge refuse to let a page create some names in a PC folder (.ini, .cfg,
+          // .lnk, names starting with ~, …); there is no way around it from here.
+          if (dirn === 'toPc' && /name is not allowed/i.test(why)) {
+            why = 'the browser does not let a web page create a file with this name in a PC folder; it stays on the card only';
+          }
+          log(`[sd] sync ${rel}: ${why}\n`);
+        }
+      }
+      // Deleting on the card frees space: files that did not fit get another try next time.
+      if (delCard) for (const [k, s] of [...fails]) if (s.startsWith('toCard:')) fails.delete(k);
+      for (const k of [...marks.keys()]) if (!pcFiles.has(k) && !cardFiles.has(k)) marks.delete(k); // gone on both sides
+
+      // Deleted folders, deepest first; one that still holds something (a file changed on the
+      // other side meanwhile) is kept, and the next sync copies it back across.
+      const byDepth = (a: string, b: string) => b.split('/').length - a.split('/').length;
+      const goneDirs = new Set<string>();
+      for (const rel of dropCardDirs.sort(byDepth)) {
+        try {
+          await fs({ op: 'unlink', path: joinPath(base, rel) });
+          goneDirs.add(rel.toLowerCase());
+        } catch {
+          /* not empty */
+        }
+      }
+      for (const rel of dropPcDirs.sort(byDepth)) {
+        try {
+          await removePc(dir, rel);
+          goneDirs.add(rel.toLowerCase());
+        } catch {
+          /* not empty */
+        }
+      }
+      link.dirs = new Set([...pcDirs.keys(), ...cardDirs.keys()].filter((k) => !goneDirs.has(k)));
+
+      const parts: string[] = [];
+      if (toCard) parts.push(`${toCard} to card`);
+      if (toPc) parts.push(`${toPc} to PC`);
+      if (delCard) parts.push(`${delCard} deleted on card`);
+      if (delPc) parts.push(`${delPc} deleted on PC`);
+      parts.push(`${same} unchanged`);
+      if (failed) parts.push(`${failed} failed (see the terminal)`);
+      link.last = { at: Date.now(), auto, summary: parts.join(', ') };
+      setStatus(syncResultText(link));
+    } catch (e) {
+      link.last = { at: Date.now(), auto, summary: (e as Error).message, failed: true };
+      setStatus(`Sync failed: ${(e as Error).message}`);
+      log(`[sd] sync of ${dir.name} failed: ${(e as Error).message}\n`);
+    } finally {
+      if (shown || !auto) await saveLink(link); // quiet auto checks change nothing worth storing
+      syncing = false;
+      if (shown) showSynced();
+      if (shown) refresh();
+    }
+  }
+
+  // ---- Auto sync: checks both sides every few seconds; quiet unless something changed ----
+  const AUTO_MS = 3000;
+  /** The emulated PicoCalc wrote to the card this recently: wait, it may be mid-file. */
+  const GUEST_QUIET_MS = 2000;
+  const autoBox = $<HTMLInputElement>('card-sync-auto');
+  const autoLabel = $<HTMLLabelElement>('card-sync-auto-label');
+  let needsClick = false;
+  let lastGuestWrite = 0;
+  function setAuto(on: boolean) {
+    autoBox.checked = on;
+    localStorage.setItem('picocalc-sync-auto', on ? '1' : '0');
+  }
+  autoBox.checked = localStorage.getItem('picocalc-sync-auto') !== '0';
+  autoBox.addEventListener('change', () => {
+    setAuto(autoBox.checked);
+    if (autoBox.checked) void runSync();
+  });
+  setInterval(() => {
+    if (!synced || syncing || !autoBox.checked || document.hidden) return;
+    if (performance.now() - lastGuestWrite < GUEST_QUIET_MS) return;
+    void runSync(true);
+  }, AUTO_MS);
   syncBtn.addEventListener('click', async () => {
     let dir: FileSystemDirectoryHandle;
     try {
       dir = await (window as unknown as { showDirectoryPicker(o?: object): Promise<FileSystemDirectoryHandle> }).showDirectoryPicker({
         id: 'picocalc-sd',
-        mode: 'read',
+        mode: 'readwrite',
       });
-    } catch {
-      return; // cancelled
+    } catch (e) {
+      if ((e as Error).name !== 'AbortError') setStatus(`Could not open the folder: ${(e as Error).message}`);
+      return; // AbortError: the picker was cancelled
     }
-    const base = joinPath(cwd, cleanName(dir.name) || 'pc');
-    synced = { dir, base };
-    showSynced();
+    synced = { dir, base: cwd, marks: new Map(), dirs: new Set() };
+    needsClick = false;
     await runSync();
   });
   syncAgain.addEventListener('click', () => void runSync());
   syncForget.addEventListener('click', () => {
     synced = null;
+    void saveLink(null);
     showSynced();
     setStatus('PC folder forgotten (the files already on the card stay).');
   });
   showSynced();
+  if (canPickDir)
+    void loadLink().then((l) => {
+      if (l && !synced) {
+        synced = l;
+        showSynced();
+        if (l.last && !statusEl.textContent) setStatus(syncResultText(l));
+      }
+    });
 
   $<HTMLButtonElement>('card-mkdir').addEventListener('click', async () => {
     const name = cleanName(prompt('New folder name:') ?? '');
@@ -465,7 +791,7 @@ export function createCardUi(send: Send, log: (text: string) => void) {
         return;
       }
       // Folders keep their structure under the card folder shown in the list; loose files dropped
-      // alongside go there too (not to the auto folder), so the whole drop lands together.
+      // alongside go there too.
       void (async () => {
         setStatus('Scanning the dropped folder…');
         const tree: TreeItem[] = [];
@@ -691,6 +1017,7 @@ export function createCardUi(send: Send, log: (text: string) => void) {
         }
         return true;
       case 'sd-activity':
+        if (msg.write) lastGuestWrite = performance.now();
         sdLed.classList.add(msg.write ? 'write' : 'read');
         clearTimeout(ledTimer);
         ledTimer = setTimeout(() => sdLed.classList.remove('read', 'write'), 120);
@@ -709,7 +1036,8 @@ interface TreeItem {
 }
 
 type SyncableDir = FileSystemDirectoryHandle & {
-  requestPermission?(o: { mode: 'read' }): Promise<PermissionState>;
+  requestPermission?(o: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
+  queryPermission?(o: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
   values(): AsyncIterable<FileSystemHandle>;
 };
 
@@ -736,6 +1064,57 @@ async function walkEntry(entry: FileSystemEntry, prefix: string, out: TreeItem[]
     const batch = await new Promise<FileSystemEntry[]>((res, rej) => reader.readEntries(res, rej));
     if (!batch.length) break;
     for (const child of batch) await walkEntry(child, rel, out);
+  }
+}
+
+// ---- Sync link persistence (IndexedDB: directory handles can be stored there) -------------
+const SYNC_DB = 'picocalc-sync';
+/** How the last sync of a link went: when, whether the watcher started it, and what it did. */
+type SyncResult = { at: number; auto: boolean; summary: string; failed?: boolean };
+type StoredLink = { dir: FileSystemDirectoryHandle; base: string; marks: [string, { size: number; pc: number; card: number }][]; dirs: string[]; last?: SyncResult };
+
+/** The status line for a link's last sync, with the date when it was not today. */
+function syncResultText(link: { dir: FileSystemDirectoryHandle; base: string; last?: SyncResult }) {
+  const r = link.last;
+  if (!r) return '';
+  const d = new Date(r.at);
+  const when = d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString() : d.toLocaleString();
+  if (r.failed) return `Sync of ${link.dir.name} ⇄ SD:/${link.base} failed at ${when}: ${r.summary}`;
+  return `${r.auto ? 'Auto-synced' : 'Synced'} ${link.dir.name} ⇄ SD:/${link.base} at ${when}: ${r.summary}`;
+}
+
+function syncDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SYNC_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('link');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveLink(link: { dir: FileSystemDirectoryHandle; base: string; marks: Map<string, StoredLink['marks'][number][1]>; dirs: Set<string>; last?: SyncResult } | null) {
+  try {
+    const db = await syncDb();
+    const tx = db.transaction('link', 'readwrite');
+    const store = tx.objectStore('link');
+    if (link) store.put({ dir: link.dir, base: link.base, marks: [...link.marks], dirs: [...link.dirs], last: link.last } satisfies StoredLink, 'current');
+    else store.delete('current');
+    await new Promise((res, rej) => ((tx.oncomplete = res), (tx.onerror = () => rej(tx.error))));
+    db.close();
+  } catch {
+    /* no IndexedDB: the link lasts until reload */
+  }
+}
+
+async function loadLink() {
+  try {
+    const db = await syncDb();
+    const req = db.transaction('link').objectStore('link').get('current');
+    const v = await new Promise<StoredLink | undefined>((res, rej) => ((req.onsuccess = () => res(req.result)), (req.onerror = () => rej(req.error))));
+    db.close();
+    return v ? { dir: v.dir, base: v.base, marks: new Map(v.marks), dirs: new Set(v.dirs), last: v.last } : null;
+  } catch {
+    return null;
   }
 }
 

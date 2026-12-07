@@ -4,3 +4,4 @@ dist/
 third_party/
 firmware/*.elf
 *.log
+sdcard/

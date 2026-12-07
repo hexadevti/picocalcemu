@@ -8,7 +8,7 @@
  *   Audio          I2S0 PDM TX (DAC mode) on 23 (L) / 22 (R)
  *   UART0          console, 115200
  */
-import { CPU_HZ, Esp32P4 } from '@picocalc/esp32p4';
+import { bootAppOffset, CPU_HZ, Esp32P4 } from '@picocalc/esp32p4';
 import { KeyEventQueue } from './devices/key-queue.js';
 import { AUDIO_SAMPLE_RATE } from './devices/pwm-audio.js';
 import { SouthBridge, SOUTHBRIDGE_ADDR } from './devices/southbridge.js';
@@ -18,8 +18,6 @@ import type { SpiDevice } from './picocalc.js';
 
 export const P4_PIN = { LCD_CS: 7, LCD_DC: 24, LCD_RST: 25, SD_CS: 47 } as const;
 
-/** Flash offset of the app when no partition table says otherwise. */
-const APP_OFFSET = 0x10000;
 const BOOTLOADER_OFFSET = 0x2000;
 const PARTITION_TABLE = 0x8000;
 const KEY_SCAN_CYCLES = CPU_HZ / 250; // 4 ms
@@ -64,19 +62,6 @@ export interface PicoCalcP4Options {
   module?: ModuleId;
   /** The boot ROM blob (packages/esp32p4/rom, see ROM_URL). */
   rom: Uint8Array;
-}
-
-/** The parts of an app image layout an ESP-IDF app needs: where the app partition starts. */
-function appOffset(flash: Uint8Array): number {
-  for (let o = PARTITION_TABLE; o < PARTITION_TABLE + 0xc00; o += 32) {
-    if (flash[o] !== 0xaa || flash[o + 1] !== 0x50) break;
-    const type = flash[o + 2];
-    const subtype = flash[o + 3];
-    if (type === 0 && (subtype === 0x00 || subtype === 0x10)) {
-      return flash[o + 4] | (flash[o + 5] << 8) | (flash[o + 6] << 16) | (flash[o + 7] << 24);
-    }
-  }
-  return APP_OFFSET;
 }
 
 /** Arduino's default partition table (nvs, otadata, app0, app1, spiffs, coredump) for a 16 MB flash. */
@@ -225,7 +210,7 @@ export class PicoCalcP4 {
     };
     soc.schedule(KEY_SCAN_CYCLES, scan);
 
-    const app = appOffset(this.flashImage);
+    const app = bootAppOffset(this.flashImage);
     if (this.flashImage[app] === 0xe9) soc.bootApp(app);
     else soc.harts[0].halted = true; // blank flash: nothing to run
   }
@@ -239,7 +224,7 @@ export class PicoCalcP4 {
         f.fill(0xff);
         f.set(defaultPartitionTable(), PARTITION_TABLE);
       }
-      const at = appOffset(f);
+      const at = bootAppOffset(f);
       f.fill(0xff, at, Math.min(f.length, at + 0x640000));
       f.set(image.subarray(0, f.length - at), at);
     } else if (image.length > BOOTLOADER_OFFSET && image[BOOTLOADER_OFFSET] === 0xe9) {

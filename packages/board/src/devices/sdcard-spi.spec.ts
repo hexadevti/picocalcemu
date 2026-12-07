@@ -75,6 +75,20 @@ describe('SdCardSpi', () => {
     expect(csd[15]).toBe(crc7Byte(csd, 15));
   });
 
+  it('answers ACMD51 (SCR) and CMD6 (SWITCH_FUNC), which ESP-IDF sdspi needs', () => {
+    const host = new Host(new SdCardSpi(MemoryBlockDevice.ofSize(4 * 1024 * 1024)));
+    host.init();
+    expect(host.cmd(55, 0)).toBe(0);
+    expect(host.cmd(51, 0)).toBe(0);
+    const scr = host.readBlock(8);
+    expect(scr[0] & 0xf).toBe(2); // SD_SPEC 2.00+
+    expect((scr[1] >> 4) & 7).toBe(3); // SDHC security
+    expect(host.cmd(6, 0x00fffff1)).toBe(0); // check: high speed
+    const st = host.readBlock(64);
+    expect(st[13] & 2).toBe(2);
+    expect(st[16] & 0xf).toBe(1);
+  });
+
   it('writes and reads single and multiple blocks', () => {
     const dev = MemoryBlockDevice.ofSize(4 * 1024 * 1024);
     const card = new SdCardSpi(dev);
