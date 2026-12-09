@@ -4,8 +4,9 @@
  *   {"t":"file",name,size,folder}  then binary chunks  then {"t":"end"}
  * The emulator answers {"t":"saved",name,path} or {"t":"error",name,msg} for each file, and
  * {"t":"ack",got} as it writes, so this side never runs more than WINDOW bytes ahead.
+ * It also browses the card: {"t":"list",path} is answered with {"t":"listing",path,entries|error}.
  */
-import { FOLDERS, MAX_UPLOAD } from './folders';
+import { MAX_UPLOAD } from './folders';
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector(s) as T;
 const CHUNK = 256 * 1024;
@@ -35,12 +36,9 @@ const pick = $<HTMLButtonElement>('#pick');
 const filesIn = $<HTMLInputElement>('#files');
 const folderSel = $<HTMLSelectElement>('#folder');
 
-for (const f of ['auto', ...FOLDERS]) {
-  const o = document.createElement('option');
-  o.value = f;
-  o.textContent = f === 'auto' ? 'auto (by file type)' : f ? `${f}/` : '/ (root)';
-  folderSel.append(o);
-}
+const autoOpt = new Option('folder for its file type', 'auto');
+const hereOpt = new Option('this folder: SD:/', 'here');
+folderSel.append(autoOpt, hereOpt);
 
 function setState(text: string, cls = '') {
   stateEl.textContent = text;
@@ -90,7 +88,10 @@ function connect() {
       setState(m.on ? 'Connected' : 'Emulator not connected', m.on ? 'on' : 'off');
       setReady(!!m.on);
       if (!m.on && waiter) waiter({ t: 'error', msg: 'The emulator went away' });
-    } else if (m.t === 'ack') acked = Number(m.got) || 0;
+      if (m.on) list(cwd);
+      else cardEl.hidden = true;
+    } else if (m.t === 'listing') showListing(m as unknown as Listing);
+    else if (m.t === 'ack') acked = Number(m.got) || 0;
     else if ((m.t === 'saved' || m.t === 'error') && waiter) waiter(m as Reply);
   };
   sock.onclose = () => {
@@ -145,7 +146,7 @@ function enqueue(files: File[]) {
       info.textContent = 'too big (512 MB max)';
       continue;
     }
-    queue.push({ file: f, folder: folderSel.value, li, info, fill });
+    queue.push({ file: f, folder: folderSel.value === 'here' ? cwd : 'auto', li, info, fill });
   }
   pump();
 }
@@ -195,11 +196,95 @@ async function sendOne(job: Job) {
   if (r.t === 'saved') {
     li.className = 'ok';
     info.textContent = `→ ${r.path}`;
+    list(r.path.split('/').slice(0, -1).join('/')); // show it where it landed
   } else {
     li.className = 'err';
     info.textContent = r.msg || 'failed';
     if (!peerOn) throw new Error('peer gone'); // keep it queued; resumes when the emulator is back
   }
+}
+
+// ---- card browser ----
+interface Listing {
+  path: string;
+  entries?: { name: string; dir: boolean; size: number }[];
+  error?: string;
+}
+const cardEl = $<HTMLElement>('#card');
+const crumbsEl = $<HTMLSpanElement>('#crumbs');
+const entriesEl = $<HTMLUListElement>('#entries');
+const cardMsg = $<HTMLDivElement>('#card-msg');
+let cwd = '';
+let listTimer: ReturnType<typeof setTimeout> | undefined;
+
+function fmtSize(n: number) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function list(path: string) {
+  if (!open()) return;
+  ws!.send(JSON.stringify({ t: 'list', path }));
+  clearTimeout(listTimer);
+  // An emulator page from before the card browser never answers.
+  listTimer = setTimeout(() => {
+    cardEl.hidden = false;
+    entriesEl.replaceChildren();
+    cardMsg.textContent = 'The emulator did not send its file list: reload the emulator page to update it.';
+  }, 3000);
+}
+$('#reload').addEventListener('click', () => list(cwd));
+
+function enter(path: string) {
+  // Opening a folder sends there; back at the root, files go by type again.
+  folderSel.value = path ? 'here' : 'auto';
+  list(path);
+}
+
+function showListing(l: Listing) {
+  clearTimeout(listTimer);
+  cardEl.hidden = false;
+  if (l.error) {
+    cardMsg.textContent = l.error;
+    if (l.path) enter(''); // the folder went away
+    return;
+  }
+  cwd = l.path;
+  hereOpt.textContent = `this folder: SD:/${cwd}`;
+  if (!cwd && folderSel.value === 'here') hereOpt.textContent = 'this folder: SD:/ (root)';
+  cardMsg.textContent = l.entries!.length ? '' : 'This folder is empty.';
+  const crumbs: HTMLElement[] = [];
+  const parts = cwd ? cwd.split('/') : [];
+  const crumb = (text: string, path: string) => {
+    const a = document.createElement('a');
+    a.href = '#';
+    a.textContent = text;
+    a.onclick = (e) => {
+      e.preventDefault();
+      enter(path);
+    };
+    crumbs.push(a);
+  };
+  crumb('SD:', '');
+  parts.forEach((p, i) => crumb(`/${p}`, parts.slice(0, i + 1).join('/')));
+  crumbsEl.replaceChildren(...crumbs);
+  const rows: HTMLLIElement[] = [];
+  const row = (name: string, dir: boolean, size: string, path: string) => {
+    const li = document.createElement('li');
+    li.className = dir ? 'dir' : 'file';
+    const n = document.createElement('span');
+    n.textContent = name;
+    const s = document.createElement('small');
+    s.textContent = size;
+    li.append(n, s);
+    if (dir) li.onclick = () => enter(path);
+    rows.push(li);
+  };
+  if (cwd) row('..', true, '', parts.slice(0, -1).join('/'));
+  const sorted = [...l.entries!].sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  for (const e of sorted) row(e.name, e.dir, e.dir ? '' : fmtSize(e.size), cwd ? `${cwd}/${e.name}` : e.name);
+  entriesEl.replaceChildren(...rows);
 }
 
 const pre = new URLSearchParams(location.search).get('c');

@@ -29,6 +29,20 @@
       li .bar i { display: block; height: 100%; width: 0; background: #7af; }
       li.ok .bar i { background: #5fd16b; } li.err .bar i { background: #d66; }
       li.err small { color: #e88; }
+      #card { margin: 18px 0; border: 1px solid #2f3437; border-radius: 12px; padding: 12px 14px; }
+      #card .head { display: flex; align-items: center; gap: 10px; }
+      #crumbs { flex: 1; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+      #crumbs a { color: #7af; text-decoration: none; }
+      #crumbs a:hover { text-decoration: underline; }
+      #reload { padding: 4px 10px; }
+      #entries { max-height: 320px; overflow-y: auto; margin-top: 8px; }
+      #entries li { display: flex; gap: 10px; padding: 6px 2px; }
+      #entries li span { flex: 1; overflow-wrap: anywhere; }
+      #entries li.dir { cursor: pointer; color: #cfe3ff; }
+      #entries li.dir:hover { background: #262b2e; }
+      #entries li.dir span::before { content: '📁 '; }
+      #entries li.file span::before { content: '📄 '; }
+      #card-msg:empty { display: none; }
     </style>
   </head>
   <body>
@@ -36,8 +50,9 @@
       <h1>Send to PicoCalc</h1>
       <div class="hint">
         In the emulator, open the SD card panel and press <b>Receive from PC</b>. Enter the 5-letter code it shows,
-        then drop files here. They are written to the emulated SD card; firmware (.uf2) lands in
-        <code>pico1-apps/</code> or <code>pico2-apps/</code>. Nothing is stored on the server.
+        then drop files here. They are written to the emulated SD card: into the folder you open below,
+        or by file type (firmware (.uf2) lands in <code>pico1-apps/</code> or <code>pico2-apps/</code>).
+        Nothing is stored on the server.
       </div>
 
       <div class="row">
@@ -48,8 +63,17 @@
       </div>
 
       <div class="row">
-        <label>Folder <select id="folder"></select></label>
+        <label>Save to <select id="folder"></select></label>
       </div>
+
+      <section id="card" hidden>
+        <div class="head">
+          <span id="crumbs"></span>
+          <button id="reload" type="button" title="Refresh">↻</button>
+        </div>
+        <ul id="entries"></ul>
+        <div id="card-msg" class="hint"></div>
+      </section>
 
       <div id="drop" aria-disabled="true">
         <div>Drop files here</div>

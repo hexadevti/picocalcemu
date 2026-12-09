@@ -5,7 +5,7 @@
  */
 import type { FatEntry } from '@picocalc/storage';
 import type { CardInfo, FromWorker, FsOp, FsResult, ToWorker } from './protocol';
-import { cleanName, extOf, FOLDERS, joinPath, MAX_UPLOAD, routeUpload, SNIFFED } from './routing';
+import { cleanName, extOf, joinPath, MAX_UPLOAD, routeUpload, SNIFFED } from './routing';
 
 const PIECE = 4 * 1024 * 1024;
 const RECV_IDLE_MS = 10 * 60 * 1000;
@@ -977,7 +977,7 @@ export function createCardUi(send: Send, log: (text: string) => void) {
       recvStatus(`Receiving ${c.name} ${Math.floor((100 * c.got) / Math.max(1, c.size))}%`);
       return;
     }
-    let m: { t: string; on?: boolean; name?: string; size?: number; folder?: string };
+    let m: { t: string; on?: boolean; name?: string; size?: number; folder?: string; path?: string };
     try {
       m = JSON.parse(data);
     } catch {
@@ -985,6 +985,16 @@ export function createCardUi(send: Send, log: (text: string) => void) {
     }
     if (m.t === 'peer') {
       recvStatus(m.on ? 'PC connected. Drop files on the /send page.' : 'Waiting for the PC…');
+    } else if (m.t === 'list') {
+      // /send browses the card: names, folders and sizes of one folder ('' = root).
+      const path = m.path ? cleanRel(m.path) : '';
+      if (path === null) return reply({ t: 'listing', path: m.path, error: 'bad path' });
+      try {
+        const entries = await fs<FatEntry[]>({ op: 'list', path: path || '/' });
+        reply({ t: 'listing', path, entries: entries.map((e) => ({ name: e.name, dir: e.dir, size: e.size })) });
+      } catch (err) {
+        reply({ t: 'listing', path, error: (err as Error).message });
+      }
     } else if (m.t === 'file') {
       if (c?.handle != null) {
         room.cur = null;
@@ -1000,7 +1010,9 @@ export function createCardUi(send: Send, log: (text: string) => void) {
         return;
       }
       const asked = m.folder ?? 'auto';
-      if (asked !== 'auto' && FOLDERS.includes(asked)) inc.folder = asked;
+      // a folder of the card the /send page browsed to, or one of the usual ones
+      const folder = asked === 'auto' ? null : asked === '' ? '' : cleanRel(asked);
+      if (folder !== null) inc.folder = folder;
       else if (!SNIFFED.has(extOf(name))) inc.folder = routeUpload(name);
       try {
         // A .uf2/.bin waits for its first chunk to pick its module's apps folder; empty files open now.
