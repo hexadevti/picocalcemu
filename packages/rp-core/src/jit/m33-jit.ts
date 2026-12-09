@@ -1014,7 +1014,7 @@ export class M33Jit extends M0Jit {
     for (let j = spans.length - 2; j >= 0; j -= 2) if (spans[j] === spans[j + 1]) spans.splice(j, 2);
     const block: Block = this.wasm
       ? new RpBlock(start, spans, ++this.serial, this.wasm)
-      : { fn: null, start, spans, valid: true, succPc: -1, succ: null, serial: ++this.serial };
+      : { fn: null, start, spans, valid: true, succPc: -1, succ: null, succPc2: -1, succ2: null, serial: ++this.serial };
     if (main.insns.length) {
       this.liveness(main.insns);
       block.fn = this.gen(main, start, block);

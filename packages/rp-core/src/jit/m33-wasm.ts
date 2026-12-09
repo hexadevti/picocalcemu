@@ -1737,6 +1737,8 @@ export class RpBlock implements Block {
   fn: BlockFn | null = null;
   succPc = -1;
   succ: Block | null = null;
+  succPc2 = -1;
+  succ2: Block | null = null;
   /** Table index of its wasm function (0: none). */
   idx = 0;
   /** Entries of its JavaScript function, and what compiles it to wasm once hot (M33Jit.promote). */

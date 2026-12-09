@@ -15,6 +15,7 @@
  * flash block.
  */
 import type { CortexM0Core } from '../cortex-m0-core.js';
+import type { RPTimer } from '../peripherals/timer.js';
 import { FLASH_START_ADDRESS, RAM_START_ADDRESS, type RP2040 } from '../rp2040.js';
 
 const FN = 1;
@@ -44,11 +45,14 @@ export interface Block {
   /** The block that last ran after this one, and the PC it started at (a one-entry link cache). */
   succPc: number;
   succ: Block | null;
+  /** A second entry, for indirect exits (returns) that alternate between two targets. */
+  succPc2: number;
+  succ2: Block | null;
   /** When it was compiled (M33Jit: a count of compiles, to tell it from later recompiles). */
   serial?: number;
 }
 
-export const NEVER: Block = { fn: null, start: 0, spans: [], valid: true, succPc: -1, succ: null };
+export const NEVER: Block = { fn: null, start: 0, spans: [], valid: true, succPc: -1, succ: null, succPc2: -1, succ2: null };
 
 interface Page {
   blocks: (Block | undefined)[];
@@ -88,6 +92,16 @@ interface Insn {
   follow: number;
   /** For a followed return (bx / pop pc): the address the traced call pushed. */
   ret: number;
+  /** A conditional branch the trace follows to its target (the fall-through is the side exit). */
+  taken?: boolean;
+  /** A conditional branch hot both ways: the side not followed, traced as a nested arm. */
+  alt?: Trace;
+}
+
+/** A traced instruction sequence, and where it goes on when its last one is not a terminator. */
+interface Trace {
+  insns: Insn[];
+  end: number;
 }
 
 /** Classifies an opcode the way executeInstruction's if-chain does; null = interpreter only. */
@@ -123,7 +137,8 @@ function classify(op: number, op2: number): [string, number, number, number, boo
   if (op >> 11 === 0b00101) return ['cmpi', 2, 0, NZCV, false];
   if (op >> 6 === 0b0100001010) return ['cmpr', 2, 0, NZCV, false];
   if (op >> 8 === 0b01000101) return ['cmphi', 2, 0, NZCV, false];
-  if (op === 0xb672 || op === 0xb662) return null; // CPSID / CPSIE
+  if (op === 0xb672) return ['cpsid', 2, 0, 0, false];
+  if (op === 0xb662) return ['cpsie', 2, 0, 0, true]; // interrupts may now be taken: leave
   if (op === 0xf3bf && ((op2 & 0xfff0) === 0x8f50 || (op2 & 0xfff0) === 0x8f40)) {
     return ['barrier', 4, 0, 0, false];
   }
@@ -152,8 +167,15 @@ function classify(op: number, op2: number): [string, number, number, number, boo
     return ['mov', 2, 0, 0, Rd === 15];
   }
   if (op >> 11 === 0b00100) return ['movs', 2, 0, FN | FZ, false];
-  if (op === 0b1111001111101111 && op2 >> 12 == 0b1000) return null; // MRS
-  if (op >> 4 === 0b111100111000 && op2 >> 8 == 0b10001000) return null; // MSR
+  if (op === 0b1111001111101111 && op2 >> 12 == 0b1000) {
+    // MRS: IPSR and PRIMASK only (the stack pointers and flags live in block locals).
+    const sysm = op2 & 0xff;
+    return (sysm === 5 || sysm === 16) && ((op2 >> 8) & 0xf) < 13 ? ['mrs', 4, 0, 0, false] : null;
+  }
+  if (op >> 4 === 0b111100111000 && op2 >> 8 == 0b10001000) {
+    // MSR PRIMASK leaves the block (interrupts may now be taken); other targets are interpreted.
+    return (op2 & 0xff) === 16 && (op & 0xf) < 13 ? ['msr', 4, 0, 0, true] : null;
+  }
   if (op >> 6 === 0b0100001101) return ['muls', 2, 0, FN | FZ, false];
   if (op >> 6 === 0b0100001111) return ['mvns', 2, 0, FN | FZ, false];
   if (op >> 6 === 0b0100001100) return ['orrs', 2, 0, FN | FZ, false];
@@ -166,7 +188,8 @@ function classify(op: number, op2: number): [string, number, number, number, boo
   if (op >> 6 === 0b0100001001) return ['negs', 2, 0, NZCV, false];
   if (op === 0b1011111100000000) return ['nop', 2, 0, 0, false];
   if (op >> 6 === 0b0100000110) return ['sbcs', 2, FC, NZCV, false];
-  if (op === 0b1011111101000000) return null; // SEV
+  if (op === 0b1011111101000000) return ['sev', 2, 0, 0, false];
+  if (op === 0b1011111100100000) return ['wfe', 2, 0, 0, true];
   if (op >> 11 === 0b11000) return ['stmia', 2, 0, 0, false];
   if (op >> 11 === 0b01100) return ['stri', 2, 0, 0, false];
   if (op >> 11 === 0b10010) return ['strsp', 2, 0, 0, false];
@@ -223,20 +246,48 @@ class Gen {
   k = 0; // static cycles since the block (iteration) start
   hasStore = false;
   hasMem = false;
+  /** Side exits of conditional branches emitted so far: each has a taken counter (SC). */
+  sides = 0;
+  /** A self loop: SRAM stores count in core.spinIo only when they change memory. */
+  spin = false;
+  /**
+   * Registers known to hold a constant at this point of the (straight-line) block: set from
+   * literal-pool loads and immediates, dropped on any other write. Reads give the constant.
+   */
+  konst = new Map<number, number>();
+  /** SRAM literal-pool words folded into the code, as [from, to) pairs for the block's spans. */
+  lits: number[] = [];
 
   constructor(
     readonly sramLen: number,
     readonly flashLen: number,
+    /** The boot ROM word at a word address (immutable), or null when there is none. */
+    readonly rom: ((a: number) => number) | null = null,
   ) {}
 
   r(n: number) {
+    const k = this.konst.get(n);
+    if (k !== undefined) return k < 0 ? `(${k})` : String(k);
     this.used.add(n);
     return `r${n}`;
   }
   w(n: number, expr: string) {
     this.used.add(n);
     this.written.add(n);
+    this.konst.delete(n);
     this.out.push(`r${n} = ${expr};`);
+  }
+  /** Writes constant `value` to register n and remembers it. */
+  wk(n: number, value: number) {
+    this.w(n, String(value | 0));
+    if (n !== 13 && n !== 15) this.konst.set(n, value | 0);
+  }
+
+  /** `addr` as a number when it is a sum of (at most two) integer constants, else null. */
+  static constAddr(addr: string): number | null {
+    const m = /^\(?(-?\d+)\)?(?: \+ \(?(-?\d+)\)?)?$/.exec(addr.trim());
+    if (!m) return null;
+    return (Number(m[1]) + (m[2] !== undefined ? Number(m[2]) : 0)) >>> 0;
   }
   emit(s: string) {
     this.out.push(s);
@@ -255,12 +306,28 @@ class Gen {
     const lim = size === 4 ? this.sramLen - 3 : size === 2 ? this.sramLen - 1 : this.sramLen;
     const flim = size === 4 ? this.flashLen - 3 : size === 2 ? this.flashLen - 1 : this.flashLen;
     const get = size === 4 ? 'getInt32(o, true)' : size === 2 ? 'getUint16(o, true)' : 'getUint8(o)';
-    const slow = size === 4 ? 'core.readUint32(a >>> 0) | 0' : `core.readUint${size * 8}(a >>> 0)`;
+    const slow = size === 4 ? 'jit.io32(core, a >>> 0) | 0' : `core.readUint${size * 8}(a >>> 0)`;
+    const K = Gen.constAddr(addr);
+    if (K !== null && (K & (size - 1)) === 0) {
+      let o: number;
+      if ((o = (K - RAM_START_ADDRESS) >>> 0) < lim) return this.emit(`v = S.${get.replace('(o', `(${o}`)};`);
+      if ((o = (K - FLASH_START_ADDRESS) >>> 0) < flim) return this.emit(`v = F.${get.replace('(o', `(${o}`)};`);
+      if (this.rom && K < 0x4000) {
+        const wv = this.rom(K & ~3);
+        const sh = (K & 3) * 8;
+        const val = size === 4 ? wv | 0 : size === 2 ? (wv >>> sh) & 0xffff : (wv >>> sh) & 0xff;
+        return this.emit(`v = ${val < 0 ? `(${val})` : val};`);
+      }
+      if (K >= 0x40000000)
+        return this.emit(
+          `a = ${K | 0}; ${this.sync()} v = ${slow}; ${this.resync()}${io ? ` x += ${K >>> 28 === 13 ? -1 : K >>> 28 === 4 ? 2 : 0};` : ''}`,
+        );
+    }
     this.emit(
       `a = (${addr}) | 0;` +
         `if ((o = (a - ${RAM_START_ADDRESS}) >>> 0) < ${lim}) v = S.${get};` +
         `else if ((o = (a - ${FLASH_START_ADDRESS}) >>> 0) < ${flim}) v = F.${get};` +
-        `else { ${this.sync()} v = ${slow}; ${this.resync()}${io ? ' x += core.cyclesIO(a) - 1;' : ''} }`,
+        `else { ${this.sync()} v = ${slow}; ${this.resync()}${io ? ' x += a >>> 28 === 13 ? -1 : a >>> 28 === 4 ? 2 : 0;' : ''} }`,
     );
   }
 
@@ -276,10 +343,18 @@ class Gen {
           ? `S.setUint16(o, ${val}, true)`
           : `S.setUint8(o, ${val})`;
     const slow = `core.writeUint${size * 8}(a >>> 0, ${val} >>> 0)`;
+    const get = size === 4 ? `S.getInt32(o, true) !== ((${val}) | 0)` : size === 2 ? `S.getUint16(o, true) !== ((${val}) & 0xffff)` : `S.getUint8(o) !== ((${val}) & 0xff)`;
+    const K = Gen.constAddr(addr);
+    if (K !== null && (K & (size - 1)) === 0 && ((K - RAM_START_ADDRESS) >>> 0) < lim) {
+      const o = (K - RAM_START_ADDRESS) >>> 0;
+      return this.emit(
+        `o = ${o};${this.spin ? '' : ' core.spinIo++;'} ${this.spin ? `if (${get}) core.spinIo++; ` : ''}${set}; if (P[${o >>> 8}] !== 0) jit.written(o, ${size});`,
+      );
+    }
     this.emit(
-      `a = (${addr}) | 0; core.spinIo++;` +
-        `if ((o = (a - ${RAM_START_ADDRESS}) >>> 0) < ${lim}) { ${set}; if (P[o >>> 8] !== 0) jit.written(o, ${size}); }` +
-        `else { ${this.sync()} ${slow}; ${this.resync()}${io ? ' x += core.cyclesIO(a, true) - 1;' : ''} }`,
+      `a = (${addr}) | 0;${this.spin ? '' : ' core.spinIo++;'}` +
+        `if ((o = (a - ${RAM_START_ADDRESS}) >>> 0) < ${lim}) { ${this.spin ? `if (${get}) core.spinIo++; ` : ''}${set}; if (P[o >>> 8] !== 0) jit.written(o, ${size}); }` +
+        `else { ${this.sync()} ${slow}; ${this.resync()}${io ? ' x += a >>> 28 === 13 ? -1 : a >>> 28 === 4 ? 3 : 0;' : ''} }`,
     );
   }
 
@@ -321,6 +396,45 @@ export class M0Jit {
   static maxInsns = MAX_INSNS;
   /** Executions of a block start before it is compiled. */
   static hot = HOT;
+  /** Times a block leaves through one conditional side exit before it is traced that way. */
+  static sideHot = 256;
+  /** Most recompiles of one block start for hot side exits. */
+  static maxTakenRetires = 8;
+  /** Forward conditional branches traces follow to their (usually taken) target. */
+  private readonly takenPcs = new Set<number>();
+  private readonly takenRetires = new Map<number, number>();
+
+  /**
+   * Block `b` left sideHot times through the side exit of the forward conditional branch at
+   * `pc`: recompile it, following the branch to its target (unless a trace already does, so
+   * both sides are hot: the fall-through stays the side exit).
+   */
+  takenHot(b: Block, pc: number) {
+    // Already known (another block found it): `b` predates that, so it is retraced too.
+    this.takenPcs.add(pc);
+    this.retireHot(b);
+  }
+
+  /** Forward conditional branches hot both ways: traces carry the other side as a nested arm. */
+  private readonly bothPcs = new Set<number>();
+  /** Nested arms (both-hot branches) a trace may hold, one inside another. */
+  static armDepth = 2;
+  /** Instructions per block, nested arms included; and per arm. */
+  static traceBudget = 160;
+  static armInsns = 40;
+
+  /** Block `b` left sideHot times through the side exit of a followed branch whose other side is hot. */
+  bothHot(b: Block, pc: number) {
+    this.bothPcs.add(pc);
+    this.retireHot(b);
+  }
+
+  private retireHot(b: Block) {
+    const r = this.takenRetires.get(b.start) ?? 0;
+    if (r >= M0Jit.maxTakenRetires) return;
+    this.takenRetires.set(b.start, r + 1);
+    this.retire(b);
+  }
   protected readonly sram: Region;
   protected readonly flash: Region;
   protected other = new Map<number, Block>();
@@ -354,6 +468,29 @@ export class M0Jit {
     rp2040.onCodeWrite = (offset, length) => this.written(offset, length);
     rp2040.onFlashWrite = () => this.flushFlash();
     rp2040.spiFlash.onChange = () => this.flushFlash();
+  }
+
+  /** The RP2040 timer, for io32 (set on first use). */
+  private timer: RPTimer | null = null;
+
+  /**
+   * A 32-bit load by compiled code outside SRAM and flash, as core.readUint32: TIMERAWL, which
+   * firmware polls millions of times a second, without the bus decode.
+   */
+  io32(core: CortexM0Core, a: number) {
+    // Boot ROM (soft-float and other table lookups): plain memory, no side effects, not I/O.
+    if (a < 0x4000 && (a & 3) === 0) return this.rp2040.bootrom[a >>> 2];
+    // SIO (CPUID, divider, spinlocks, FIFO): as rp2040.readUint32 does after its decode.
+    if (a >>> 28 === 0xd) {
+      core.spinIo++;
+      return this.rp2040.sio.readUint32(a - 0xd0000000);
+    }
+    if (a === 0x40054028 || a === 0x40054024) {
+      core.spinIo++;
+      const timer = (this.timer ??= this.rp2040.peripherals[0x40054] as RPTimer);
+      return a === 0x40054028 ? timer.readRawLow() : timer.readRawHigh();
+    }
+    return core.readUint32(a);
   }
 
   /** Drops every compiled block (after loading new firmware). */
@@ -487,9 +624,17 @@ export class M0Jit {
       let b: Block | null = null;
       if (prev !== null && prev.succPc === pc && prev.succ!.valid) {
         b = prev.succ;
+      } else if (prev !== null && prev.succPc2 === pc && prev.succ2!.valid) {
+        b = prev.succ2;
+        prev.succPc2 = prev.succPc; // most recent first
+        prev.succ2 = prev.succ;
+        prev.succPc = pc;
+        prev.succ = b;
       } else {
         b = this.lookup(core);
         if (b !== null && prev !== null) {
+          prev.succPc2 = prev.succPc;
+          prev.succ2 = prev.succ;
           prev.succPc = R[15];
           prev.succ = b;
         }
@@ -588,6 +733,15 @@ export class M0Jit {
     return true;
   }
 
+  /** The word at literal-pool address `a` (SRAM, flash or boot ROM), or null elsewhere. */
+  private literal(a: number): number | null {
+    let o: number;
+    if ((o = (a - RAM_START_ADDRESS) >>> 0) < this.sram.size - 3) return this.sramView.getInt32(o, true);
+    if ((o = (a - FLASH_START_ADDRESS) >>> 0) < this.flash.size - 3) return this.flashView.getInt32(o, true);
+    if (a < this.romSize && (a & 3) === 0) return this.rp2040.bootrom[a >>> 2] | 0;
+    return null;
+  }
+
   /** Which table an address's blocks live in: 1 SRAM, 2 flash, 3 boot ROM, 0 none. */
   protected regionOf(addr: number) {
     if (((addr - RAM_START_ADDRESS) >>> 0) < this.sram.size) return 1;
@@ -602,52 +756,27 @@ export class M0Jit {
    * left to the interpreter, or after maxInsns.
    */
   protected compile(start: number): Block {
-    const rp = this.rp2040;
-    const insns: Insn[] = [];
     const region = this.regionOf(start);
-    const seen = new Set<number>();
-    const calls: number[] = []; // return addresses of the calls traced into
-    const spans: number[] = [start, start];
-    const follows = (target: number) =>
-      target !== start && !seen.has(target) && this.regionOf(target) === region;
-    let pc = start;
-    while (insns.length < M0Jit.maxInsns && !seen.has(pc)) {
-      const op = rp.readUint16(pc);
-      const op2 = op >> 12 === 0b1111 || op >> 11 === 0b11101 ? rp.readUint16(pc + 2) : 0;
-      const c = classify(op, op2);
-      if (!c) break;
-      const [tag, size, fr, fw, term] = c;
-      const ins: Insn = { pc, op, op2, size, tag, fr, fw, term, liveOut: FALL, follow: -1, ret: -1 };
-      insns.push(ins);
-      seen.add(pc);
-      let next = pc + size;
-      spans[spans.length - 1] = next;
-      if (term) {
-        if (M0Jit.maxInsns > 1) ins.follow = this.followOf(ins, start, follows, calls);
-        if (ins.follow < 0) {
-          pc = next;
-          break;
-        }
-        next = ins.follow;
-        if (next !== pc + size) spans.push(next, next);
-      }
-      pc = next;
-      // Stay inside one memory region.
-      if (this.regionOf(pc) !== region) break;
-    }
-    if (spans[spans.length - 1] === spans[spans.length - 2]) spans.length -= 2;
-    const block: Block = { fn: null, start, spans, valid: true, succPc: -1, succ: null };
+    const spans: number[] = [];
+    const ctx = { start, region, spans, budget: M0Jit.traceBudget };
+    const main = this.traceFrom(start, ctx, new Set<number>(), [], M0Jit.maxInsns, 0);
+    const insns = main.insns;
+    const block: Block = { fn: null, start, spans, valid: true, succPc: -1, succ: null, succPc2: -1, succ2: null };
     if (insns.length) {
-      let live = FALL;
-      for (let i = insns.length - 1; i >= 0; i--) {
-        const ins = insns[i];
-        ins.liveOut = live;
-        live = (live & ~ins.fw) | ins.fr;
-        // A side exit (taken branch, failed return guard) leaves with every flag.
-        if (ins.follow >= 0 && ins.tag !== 'b' && ins.tag !== 'bl') live = FALL;
-      }
+      // A conditional self loop: the trace goes on where the loop exits (seen holds the body).
       const last = insns[insns.length - 1];
-      block.fn = this.generate(insns, start, last.follow >= 0 ? last.follow : pc, block);
+      let cont: Trace | null = null;
+      if (
+        last.term && last.follow < 0 && last.tag === 'bcond' && this.branchTarget(last) === start &&
+        M0Jit.maxInsns > 1 && this.regionOf(last.pc + 2) === region
+      ) {
+        const seen = new Set(insns.map((i) => i.pc));
+        cont = this.traceFrom(last.pc + 2, ctx, seen, [], M0Jit.maxInsns, 0);
+        if (!cont.insns.length) cont = null;
+        else this.traceLive(cont);
+      }
+      this.traceLive(main);
+      block.fn = this.generate(insns, start, main.end, block, cont);
       this.compiled++;
     }
     for (const pg of this.spanPages(spans)) {
@@ -659,6 +788,80 @@ export class M0Jit {
     return block;
   }
 
+  /**
+   * Traces from `pc` (see compile) for at most `max` instructions, appending the code ranges it
+   * covers to ctx.spans. At a both-hot forward branch the side it does not follow is traced too,
+   * as a nested arm with its own copy of the call stack.
+   */
+  private traceFrom(
+    pc: number,
+    ctx: { start: number; region: number; spans: number[]; budget: number },
+    seen: Set<number>,
+    calls: number[],
+    max: number,
+    depth: number,
+  ): Trace {
+    const rp = this.rp2040;
+    const { start, region, spans } = ctx;
+    const insns: Insn[] = [];
+    const follows = (target: number) =>
+      target !== start && !seen.has(target) && this.regionOf(target) === region;
+    let lo = pc; // the current straight run of code, [lo, pc)
+    while (insns.length < max && ctx.budget > 0 && !seen.has(pc)) {
+      const op = rp.readUint16(pc);
+      const op2 = op >> 12 === 0b1111 || op >> 11 === 0b11101 ? rp.readUint16(pc + 2) : 0;
+      const c = classify(op, op2);
+      if (!c) break;
+      const [tag, size, fr, fw, term] = c;
+      const ins: Insn = { pc, op, op2, size, tag, fr, fw, term, liveOut: FALL, follow: -1, ret: -1 };
+      insns.push(ins);
+      ctx.budget--;
+      seen.add(pc);
+      let next = pc + size;
+      if (term) {
+        if (M0Jit.maxInsns > 1) ins.follow = this.followOf(ins, start, follows, calls);
+        if (ins.follow < 0) {
+          pc = next;
+          break;
+        }
+        if (tag === 'bcond' && depth < M0Jit.armDepth && this.bothPcs.has(pc)) {
+          const other = ins.taken ? pc + 2 : this.branchTarget(ins);
+          if (other > pc && follows(other) && ctx.budget > 4) {
+            const arm = this.traceFrom(other, ctx, new Set(seen), calls.slice(), M0Jit.armInsns, depth + 1);
+            if (arm.insns.length) ins.alt = arm;
+          }
+        }
+        if (ins.follow !== next) {
+          spans.push(lo, next);
+          lo = ins.follow;
+        }
+        next = ins.follow;
+      }
+      pc = next;
+      // Stay inside one memory region.
+      if (this.regionOf(pc) !== region) break;
+    }
+    const last = insns[insns.length - 1];
+    const end = last !== undefined && last.follow >= 0 ? last.follow : pc;
+    if (last !== undefined && last.pc + last.size > lo && (last.follow < 0 || last.follow === last.pc + last.size)) {
+      spans.push(lo, last.pc + last.size);
+    }
+    return { insns, end };
+  }
+
+  /** Flags each instruction leaves live (nested arms too). */
+  private traceLive(t: Trace) {
+    let live = FALL;
+    for (let i = t.insns.length - 1; i >= 0; i--) {
+      const ins = t.insns[i];
+      ins.liveOut = live;
+      live = (live & ~ins.fw) | ins.fr;
+      // A side exit (taken branch, failed return guard) leaves with every flag.
+      if (ins.follow >= 0 && ins.tag !== 'b' && ins.tag !== 'bl') live = FALL;
+      if (ins.alt) this.traceLive(ins.alt);
+    }
+  }
+
   /** Where a trace continues past terminator `ins`, or -1 to end the block there. */
   private followOf(ins: Insn, start: number, follows: (t: number) => boolean, calls: number[]) {
     const { pc, tag } = ins;
@@ -667,9 +870,17 @@ export class M0Jit {
         const t = this.branchTarget(ins);
         return follows(t) ? t : -1;
       }
-      case 'bcond':
+      case 'bcond': {
         // A branch back to the start ends the block (it loops in place); others are side exits.
-        return this.branchTarget(ins) !== start && follows(pc + 2) ? pc + 2 : -1;
+        const t = this.branchTarget(ins);
+        if (t === start) return -1;
+        // A hot forward branch: the trace goes on at its target.
+        if (t > pc && this.takenPcs.has(pc) && follows(t)) {
+          ins.taken = true;
+          return t;
+        }
+        return follows(pc + 2) ? pc + 2 : -1;
+      }
       case 'bl': {
         const t = this.blTarget(ins);
         if (!follows(t)) return -1;
@@ -689,8 +900,53 @@ export class M0Jit {
     return -1;
   }
 
-  private generate(insns: Insn[], start: number, end: number, block: Block): BlockFn {
-    const g = new Gen(this.sramLen(), this.flash.size);
+  /** The block being generated goes on past its self loop's exit (see compile). */
+  private loopCont = false;
+
+  /** timerWait of the block being generated (JS arguments for timerPark), or null. */
+  private m0Wait: string | null = null;
+
+  /**
+   * A self loop that waits for a timer deadline: `ldr rD, [rB, #imm]`, then `subs rD, rD, rM` /
+   * `cmp rD, rM`, then `bmi start`, with rB and the rM untouched. It leaves once the timer
+   * reaches the sum of the rM. Returns the JS arguments for timerPark (address, deadline).
+   */
+  private m0TimerWait(insns: Insn[]) {
+    if (insns.length < 3 || insns.some((i, k) => i.size !== 2 || (i.term && k < insns.length - 1))) return null;
+    const ld = insns[0].op;
+    const br = insns[insns.length - 1];
+    if ((ld & 0xf800) !== 0x6800 || br.tag !== 'bcond' || ((br.op >>> 8) & 0xf) !== 4) return null;
+    const d = ld & 7;
+    const b = (ld >>> 3) & 7;
+    if (b === d) return null;
+    const terms: number[] = [];
+    for (let i = 1; i < insns.length - 1; i++) {
+      const h = insns[i].op;
+      let m: number;
+      if ((h & 0xfe00) === 0x1a00 && (h & 7) === d && ((h >>> 3) & 7) === d) m = (h >>> 6) & 7;
+      else if ((h & 0xffc0) === 0x4280 && (h & 7) === d && i === insns.length - 2) m = (h >>> 3) & 7;
+      else return null;
+      if (m === d || m === b) return null;
+      terms.push(m);
+    }
+    return `(r${b} + ${((ld >>> 6) & 0x1f) * 4}) | 0, (${terms.map((m) => `r${m}`).join(' + ')}) | 0`;
+  }
+
+  /**
+   * Parks a core that waits in a loop for the timer (TIMERAWL/TIMELR at `addr`) to reach
+   * `deadline` µs, until just then. Returns whether it parked.
+   */
+  timerPark(core: CortexM0Core, addr: number, deadline: number) {
+    if (addr !== 0x40054028 && addr !== 0x4005400c) return false;
+    const now = this.rp2040.clock.nanos;
+    const left = (deadline - Math.floor(now / 1000)) | 0;
+    if (left < 1) return false;
+    this.rp2040.idleFor(core, left * 1000 - Math.floor(now % 1000));
+    return core.waiting;
+  }
+
+  private generate(insns: Insn[], start: number, end: number, block: Block, cont: Trace | null = null): BlockFn {
+    const g = new Gen(this.sramLen(), this.flash.size, (a) => this.rp2040.bootrom[a >>> 2]);
     const lastInsn = insns[insns.length - 1];
     const ends = lastInsn.term && lastInsn.follow < 0;
     // A branch back to the block start loops inside the function.
@@ -698,6 +954,9 @@ export class M0Jit {
       ends &&
       (lastInsn.tag === 'bcond' || lastInsn.tag === 'b') &&
       this.branchTarget(lastInsn) === start;
+    this.m0Wait = selfLoop ? this.m0TimerWait(insns) : null;
+    this.loopCont = selfLoop && cont !== null && lastInsn.tag === 'bcond';
+    g.spin = selfLoop;
     const WB = '/*WB*/';
     const exit = (pcExpr: string, extra = '') =>
       `${WB} core.cycles = c0 + x + ${g.k}; R[15] = ${pcExpr};${extra} return x + ${g.k};`;
@@ -715,7 +974,24 @@ export class M0Jit {
       this.genTerminator(g, lastInsn, selfLoop, start, exit, WB);
     }
     const tail = g.out.join('\n');
+    g.out = [];
+    // The code after a self loop's exit, outside the loop (genTerminator broke out to it).
+    if (selfLoop && this.loopCont) {
+      const c = cont!;
+      const cl = c.insns[c.insns.length - 1];
+      const cEnds = cl.term && cl.follow < 0;
+      for (const ins of c.insns) {
+        if (ins === cl && cEnds) break;
+        if (ins.follow >= 0) this.genFollow(g, ins, exit, WB);
+        else this.genInsn(g, ins);
+      }
+      if (cEnds) this.genTerminator(g, cl, false, -1, exit, WB);
+      else g.emit(exit(String(c.end)));
+    }
+    this.loopCont = false;
+    const after = g.out.join('\n');
 
+    if (g.lits.length) block.spans.push(...g.lits);
     const regs = [...g.used].filter((n) => n < 15).sort((a, b) => a - b);
     const written = [...g.written].filter((n) => n < 15).sort((a, b) => a - b);
     const flagNames = ['N', 'Z', 'C', 'V'];
@@ -726,7 +1002,9 @@ export class M0Jit {
       ' ' +
       flagsWritten.map((f) => `core.${f} = ${f};`).join(' ');
     const src =
-      `'use strict';\nreturn function block_${start.toString(16)}(core, limit) {\n` +
+      `'use strict';\n` +
+      (g.sides ? `const SC = new Int32Array(${g.sides});\n` : '') +
+      `return function block_${start.toString(16)}(core, limit) {\n` +
       `const R = core.registers; const c0 = core.cycles; let x = 0;\n` +
       `let a = 0, o = 0, v = 0, t = 0, res = 0;\n` +
       (regs.length ? `let ${regs.map((n) => `r${n} = R[${n}] | 0`).join(', ')};\n` : '') +
@@ -736,6 +1014,7 @@ export class M0Jit {
       '\n' +
       tail.split(WB).join(wb) +
       (selfLoop ? `\n}` : '') +
+      (after ? '\n' + after.split(WB).join(wb) : '') +
       `\n};`;
     this.onCompile?.(start, src);
     const factory = new Function('jit', 'S', 'F', 'P', 'B', src);
@@ -806,9 +1085,31 @@ export class M0Jit {
       case 'bcond': {
         const target = this.branchTarget(ins);
         this.useFlags(g, ins.fr);
+        if (ins.taken) {
+          // Followed to the target (forward); not taken leaves, or runs the nested arm.
+          g.k += 1;
+          if (ins.alt) {
+            g.emit(`if (!(${condExpr((op >> 8) & 0xf)})) {`);
+            this.genArm(g, ins.alt, exit, WB);
+            g.emit('}');
+          } else {
+            const hot = `if (++SC[${g.sides++}] === ${M0Jit.sideHot}) jit.bothHot(B, ${pc}); `;
+            g.emit(`if (!(${condExpr((op >> 8) & 0xf)})) { ${hot}${exit(String(pc + 2))} }`);
+          }
+          g.k += 1;
+          return;
+        }
         g.k += 2;
+        if (ins.alt) {
+          g.emit(`if (${condExpr((op >> 8) & 0xf)}) {`);
+          this.genArm(g, ins.alt, exit, WB);
+          g.emit('}');
+          g.k -= 1;
+          return;
+        }
         const spin = target < pc + 4 ? ` core.spinCheck(${target});` : '';
-        g.emit(`if (${condExpr((op >> 8) & 0xf)}) { ${exit(String(target), spin)} }`);
+        const hot = target > pc ? `if (++SC[${g.sides++}] === ${M0Jit.sideHot}) jit.takenHot(B, ${pc}); ` : '';
+        g.emit(`if (${condExpr((op >> 8) & 0xf)}) { ${hot}${exit(String(target), spin)} }`);
         g.k -= 1;
         return;
       }
@@ -832,6 +1133,23 @@ export class M0Jit {
       }
     }
     throw new Error(`jit: cannot follow ${tag}`);
+  }
+
+  /** A nested arm, inside the `if` of its branch: it ends in exits of its own. */
+  private genArm(g: Gen, arm: Trace, exit: (pcExpr: string, extra?: string) => string, WB: string) {
+    const k = g.k;
+    const konst = new Map(g.konst);
+    const last = arm.insns[arm.insns.length - 1];
+    const ends = last.term && last.follow < 0;
+    for (const ins of arm.insns) {
+      if (ins === last && ends) break;
+      if (ins.follow >= 0) this.genFollow(g, ins, exit, WB);
+      else this.genInsn(g, ins);
+    }
+    if (ends) this.genTerminator(g, last, false, -1, exit, WB);
+    else g.emit(exit(String(arm.end)));
+    g.k = k;
+    g.konst = konst;
   }
 
   private genTerminator(
@@ -861,20 +1179,24 @@ export class M0Jit {
           g.emit(
             `if (x < limit && !core.interruptsUpdated && !core.waiting${g.hasStore ? ' && B.valid' : ''}) {`,
           );
-          if (!g.hasStore) {
-            // A store-free loop may be a spin: let the core's detector see each iteration.
+          {
+            // A timer wait parks to its deadline.
+            if (this.m0Wait !== null) {
+              g.emit(`if (jit.timerPark(core, ${this.m0Wait})) { ${WB} core.cycles = c0 + x; R[15] = ${target}; return x; }`);
+            }
+            // Let the core's spin detector see each iteration (stores that change SRAM count as I/O).
             g.emit(
               `${WB} core.cycles = c0 + x; core.spinCheck(${target}); if (core.waiting) { R[15] = ${target}; return x; }`,
             );
           }
           g.emit(`continue; }`);
           g.emit(
-            `${WB} core.cycles = c0 + x; R[15] = ${target};${g.hasStore ? ` core.spinCheck(${target});` : ''} return x;`,
+            `${WB} core.cycles = c0 + x; R[15] = ${target}; return x;`,
           );
           g.emit(`}`);
           if (tag === 'bcond') {
             g.k = k - 1;
-            g.emit(exit(String(next)));
+            g.emit(this.loopCont ? 'break;' : exit(String(next)));
           }
         } else if (tag === 'bcond') {
           g.emit(`if (${cond}) { ${exit(String(target), spin(target))} }`);
@@ -926,6 +1248,24 @@ export class M0Jit {
         g.emit(exit(`(${value} & ~1) >>> 0`));
         return;
       }
+      case 'cpsie':
+        g.k += 1;
+        g.emit(exit(String(next), ' core.PM = false; core.interruptsUpdated = true;'));
+        return;
+      case 'msr':
+        g.k += 3;
+        g.emit(`v = ${g.r(op & 0xf)};`);
+        g.emit(exit(String(next), ' core.PM = (v & 1) !== 0; core.interruptsUpdated = true;'));
+        return;
+      case 'wfe':
+        g.k += 2;
+        g.emit(
+          exit(
+            String(next),
+            ' if (core.eventRegistered) core.eventRegistered = false; else { core.waiting = true; core.waitingForEvent = true; }',
+          ),
+        );
+        return;
     }
     throw new Error(`jit: no terminator ${tag}`);
   }
@@ -1054,11 +1394,21 @@ export class M0Jit {
         g.k++;
         g.w(r8, 'v');
         return;
-      case 'ldrlit':
-        g.load(4, String((((pc + 4) & 0xfffffffc) + ((op & 0xff) << 2)) | 0), true);
+      case 'ldrlit': {
+        const la = (((pc + 4) & 0xfffffffc) + ((op & 0xff) << 2)) >>> 0;
+        const lv = this.literal(la);
+        if (lv !== null) {
+          // A constant: an SRAM literal joins the block's spans, so a write to it drops the block.
+          if (((la - RAM_START_ADDRESS) >>> 0) < this.sram.size) g.lits.push(la, la + 4);
+          g.k++;
+          g.wk(r8, lv);
+          return;
+        }
+        g.load(4, String(la | 0), true);
         g.k++;
         g.w(r8, 'v');
         return;
+      }
       case 'ldrr':
         g.load(4, `${g.r(hi3)} + ${g.r(mid3)}`, true);
         g.k++;
@@ -1121,12 +1471,17 @@ export class M0Jit {
       case 'mov': {
         const Rm = (op >> 3) & 0xf;
         const Rd = ((op >> 4) & 0x8) | (op & 0x7);
+        const known = Rm === 15 ? pc + 4 : g.konst.get(Rm);
+        if (known !== undefined && Rd !== 13) {
+          g.wk(Rd, known);
+          return;
+        }
         const value = Rm === 15 ? String(pc + 4) : g.r(Rm);
         g.w(Rd, Rd === 13 ? `${value} & ~3` : `${value} | 0`);
         return;
       }
       case 'movs':
-        g.w(r8, String(op & 0xff));
+        g.wk(r8, op & 0xff);
         g.flags(need, 'false', String((op & 0xff) === 0), null, null);
         return;
       case 'muls':
@@ -1200,6 +1555,18 @@ export class M0Jit {
         return;
       case 'nop':
         return;
+      case 'cpsid':
+        g.emit('core.PM = true;');
+        return;
+      case 'sev':
+        g.emit('if (core.onSev) core.onSev(); else core.eventRegistered = true;');
+        return;
+      case 'mrs': {
+        const op2 = ins.op2;
+        g.k += 2;
+        g.w((op2 >> 8) & 0xf, (op2 & 0xff) === 5 ? 'core.IPSR' : '(core.PM ? 1 : 0)');
+        return;
+      }
       case 'sbcs':
         g.sub(need, g.r(lo3), g.r(mid3), 'C');
         g.w(lo3, 'res');
