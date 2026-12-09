@@ -20,9 +20,15 @@ An emulator for the [ClockworkPi PicoCalc](https://www.clockworkpi.com/picocalc)
 | :---: | :---: |
 | ![The PicoCalc UF2 loader listing the apps on the SD card](docs/images/loader.png) | ![MicroPython running on the emulated RP2040](docs/images/micropython.png) |
 
-| On a phone | Sending files from a PC |
-| :---: | :---: |
-| <img src="docs/images/phone.png" alt="The emulator on a phone" width="300"> | ![The send page browsing the emulated SD card](docs/images/send.png) |
+On an iPhone (simulated, installed as an app):
+
+| Normal view | Full screen | Options |
+| :---: | :---: | :---: |
+| <img src="docs/images/iphone.png" alt="The emulator inside a simulated iPhone frame, running as an installed app" width="260"> | <img src="docs/images/iphone-full.png" alt="The emulator in full screen inside a simulated iPhone frame, with the keyboard filling the screen" width="260"> | <img src="docs/images/iphone-options.png" alt="The Options sheet open on a simulated iPhone, showing the core module, battery and SD card controls" width="260"> |
+
+Sending files from a PC, straight into a folder on the emulated SD card:
+
+![The send page browsing the emulated SD card](docs/images/send.png)
 
 ## Using it
 
