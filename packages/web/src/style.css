@@ -334,8 +334,11 @@ body.fullscreen .device {
 }
 
 .stats {
-  font: 12px ui-monospace, Consolas, monospace;
+  font: 12px/16px ui-monospace, Consolas, monospace;
   color: #8fa;
+  /* Always two lines tall (the audio figures wrap it), so the panel below never jumps. */
+  height: 32px;
+  overflow: hidden;
 }
 
 .controls {
@@ -757,6 +760,9 @@ button:hover,
     gap: 0 8px;
     background: #15181a;
     border-bottom: 1px solid #262a2c;
+  }
+  .stats {
+    height: 48px; /* three lines: the narrow column wraps the audio figures once more */
   }
   .panel-close {
     display: block;
