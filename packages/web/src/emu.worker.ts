@@ -29,8 +29,15 @@ const SLICE_MS = 10;
 const CARD_WAIT_MS = 1500;
 /** How far simulated time may lag the wall clock and still be caught up (see tick()). */
 const MAX_BEHIND_MS = 20;
-/** Share of the worker's time the emulation may use when sizing the time scale. */
-const HOST_BUDGET = 0.7;
+/**
+ * Share of the worker's time the emulation may use when sizing the time scale. Not lower: a
+ * firmware that paces itself (emu8, pico-386) loses real work, not just idle spin, to a slower
+ * clock, so its load barely falls and the controller kept slowing it (Apple II on RP2040: 0.7 held
+ * emu8 at 0.67 MHz on a host 1.4x slower than one that runs it at full clock under 0.85, which
+ * holds 0.95 MHz; PoP on RP2350 dropped 12.6% of real time at 0.7, 7.9% at 0.85). Above ~0.9 the
+ * dropped time and the slowdown both grow again.
+ */
+const HOST_BUDGET = 0.85;
 /** Keep simulated time in step with the wall clock by stretching cycles (PicoCalc.timeScale). */
 let realtimeClock = true;
 
