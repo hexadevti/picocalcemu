@@ -6,6 +6,15 @@
     <meta name="theme-color" content="#111315" />
     <title>PicoCalc Emulator</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect x=%272%27 y=%271%27 width=%2712%27 height=%2714%27 rx=%272%27 fill=%27%233a3f42%27/%3E%3Crect x=%274%27 y=%273%27 width=%278%27 height=%276%27 fill=%27%23000%27/%3E%3C/svg%3E" />
+    <!-- Installable app (PWA): Add to Home Screen on iOS, Install on Android / desktop. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="PicoCalc" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <!-- The device photo is the page's main picture: fetch it with the stylesheet, not after it. -->
+    <link rel="preload" href="/picocalc.webp" as="image" type="image/webp" fetchpriority="high" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
@@ -14,7 +23,7 @@
         <div class="device" id="device">
           <canvas id="lcd" width="320" height="320"></canvas>
           <span class="led" id="led" title="Power LED / GP25"></span>
-          <button type="button" class="power-btn" id="power" title="Power button (KEY_POWER)" aria-label="power"></button>
+          <button type="button" class="power-btn" id="power" title="Power button (KEY_POWER). Hold for 1 second to reset." aria-label="power"></button>
           <div class="keyboard" id="keyboard"></div>
           <div class="vol-wheel" id="vol-wheel" role="slider" aria-label="Volume" aria-valuemin="0" aria-valuemax="100" title="Volume: drag up/down or scroll"></div>
           <div class="vol-osd" id="vol-osd" hidden><span class="vol-icon">🔊</span><span class="vol-bar"><span id="vol-fill"></span></span><span id="vol-pct"></span></div>
@@ -111,8 +120,20 @@
       </aside>
     </main>
 
-    <!-- Small screens only: the side panel becomes a sheet opened by this button. -->
-    <button type="button" class="options-btn" id="options-btn" aria-controls="panel" aria-expanded="false">☰ Options</button>
+    <!-- Small screens only: the side panel becomes a sheet opened by Options; on phones, Full screen
+         swaps the device photo for a screen-filling LCD and keyboard. -->
+    <div class="phone-head" aria-hidden="true"><span class="logo"></span></div>
+    <div class="phone-bar">
+      <button type="button" class="options-btn" id="options-btn" aria-controls="panel" aria-expanded="false">☰ Options</button>
+      <button type="button" class="full-btn" id="phone-full-btn" aria-pressed="false">⛶ Full screen</button>
+    </div>
+
+    <!-- Over the LCD while the stock SD card files download (first visit, or Format + restore). -->
+    <div class="seed-osd" id="seed-osd" role="status" aria-live="polite" hidden>
+      <div class="seed-title" id="seed-title">Downloading SD card…</div>
+      <div class="seed-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="seed-bar"><span id="seed-fill"></span></div>
+      <div class="seed-text" id="seed-text"></div>
+    </div>
 
     <dialog class="help" id="help">
       <div class="help-head">
@@ -133,7 +154,10 @@
 
       <h3>Device</h3>
       <ul>
-        <li><b>Power</b>: the button at the device's top-right corner.</li>
+        <li><b>Power</b>: the button at the device's top-right corner. Hold it for a second to reset the module.</li>
+        <li>Keys held while the module resets stay held, as when you power on a real PicoCalc. With the
+          uf2loader bootloader (v2.4 or later) on a Pico, hold <b>F5</b> or <b>↑</b> and hold the power
+          button for a second to open the loader menu instead of the app.</li>
         <li><b>Volume</b>: the wheel on the device's left edge. Drag it up or down, or scroll over it.
           <b>Mute</b> turns sound off altogether.</li>
         <li>Browsers only allow sound after you interact with the page: it starts with your first click or key press.</li>

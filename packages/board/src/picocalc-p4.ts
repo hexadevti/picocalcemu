@@ -150,6 +150,11 @@ export class PicoCalcP4 {
     return ((this.baseCycles + this.soc.now) / CPU_HZ) * 1000;
   }
 
+  /** Wall time the JIT has spent compiling (ms; starts over when the SoC is rebuilt). */
+  get compileMs() {
+    return this.soc.jit.compileMs;
+  }
+
   /** See PicoCalc.timeScale: the CPU gets 1/scale of its instructions per simulated cycle. */
   get timeScale() {
     return this.scale;
@@ -271,8 +276,14 @@ export class PicoCalcP4 {
     return cycles;
   }
 
+  /**
+   * Runs for a duration of simulated time. Returns the CPU cycles the cores got, as PicoCalc does:
+   * fewer than the duration's cycles while timeScale slows the clock. The web worker sizes the
+   * scale from this (cycles per wall ms), so returning simulated cycles made it think the host was
+   * timeScale times faster and settle below real time.
+   */
   runFor(ms: number) {
-    return this.run(Math.round((ms / 1000) * CPU_HZ));
+    return Math.round(this.run(Math.round((ms / 1000) * CPU_HZ)) / this.scale);
   }
 
   feedUart(bytes: Iterable<number>) {

@@ -4,7 +4,7 @@
 // faster or slower (linear interpolation) instead of skipping. When the queue runs dry it fades
 // out and re-primes rather than dropping to zero mid-wave, which would click.
 const SIZE = 48000; // 1 s of stereo frames
-const TARGET = 3360; // 70 ms
+const TARGET = 5760; // 120 ms: 70 was on the edge with the browser's scheduling hitches
 const MAX = 14400; // 300 ms: beyond this the emulator ran far ahead; skip back to TARGET
 const MAX_SKEW = 0.005;
 
@@ -19,8 +19,17 @@ class PicoCalcAudio extends AudioWorkletProcessor {
     this.playing = false;
     this.lastL = 0;
     this.lastR = 0;
-    this.port.onmessage = (e) => {
+    this.drops = 0; // times the queue ran dry this second
+    this.skips = 0; // times it overflowed and frames were thrown away
+    this.qSum = 0;
+    this.blocks = 0;
+    const onSamples = (e) => {
       const s = e.data;
+      if (s.port) {
+        // The worker's samples come straight down this channel (see main.ts startAudio).
+        s.port.onmessage = onSamples;
+        return;
+      }
       const frames = s.length >> 1;
       for (let i = 0; i < frames; i++) {
         this.buf[this.write * 2] = s[i * 2];
@@ -32,8 +41,10 @@ class PicoCalcAudio extends AudioWorkletProcessor {
       if (this.count > MAX) {
         this.read = (this.read + this.count - TARGET) % SIZE;
         this.count = TARGET;
+        this.skips++;
       }
     };
+    this.port.onmessage = onSamples;
   }
 
   process(_inputs, outputs) {
@@ -58,6 +69,7 @@ class PicoCalcAudio extends AudioWorkletProcessor {
           this.count--;
         }
       } else {
+        if (this.playing) this.drops++;
         // Ran dry: fade the last level out (~5 ms) and wait for TARGET frames again.
         this.playing = false;
         this.lastL *= 0.995;
@@ -65,6 +77,12 @@ class PicoCalcAudio extends AudioWorkletProcessor {
       }
       l[i] = this.lastL;
       r[i] = this.lastR;
+    }
+    this.qSum += this.count;
+    if (++this.blocks === 375) {
+      // Once a second (375 blocks of 128 frames at 48 kHz): health for the stats line.
+      this.port.postMessage({ drops: this.drops, skips: this.skips, queueMs: this.qSum / this.blocks / 48 });
+      this.drops = this.skips = this.qSum = this.blocks = 0;
     }
     return true;
   }

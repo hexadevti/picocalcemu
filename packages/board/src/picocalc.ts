@@ -81,8 +81,11 @@ export interface PicoCalcOptions {
 export class PicoCalc {
   /** Run quantum (cycles) while both cores are busy: how often they interleave. */
   static dualQuantum = 512;
-  /** Most cycles one core runs at a time while the other sleeps. */
-  static loneQuantum = 1024;
+  /**
+   * Most cycles one core runs at a time while the other sleeps (it still stops at the next timer
+   * event). Larger slices mean fewer dispatcher round trips: about 5% faster on pico-386.
+   */
+  static loneQuantum = 4096;
 
   readonly module: ModuleSpec;
   readonly clock = new SimulationClock();
@@ -169,6 +172,8 @@ export class PicoCalc {
     });
     this.psram = new PsramSpi(this.module.boardPsram ? 8 * 1024 * 1024 : 0);
     this.audio = new PwmAudio(this.mcu);
+    // GP26/27 only reach the amplifier's RC filter, and PwmAudio follows the duty from CC writes.
+    this.mcu.pwm.channels[5].quietOutputs = true;
 
     // SPI frames take their wire time, so DMA-fed LCD refreshes run at the real pixel rate.
     for (const spi of this.mcu.spi) spi.timed = true;
@@ -186,6 +191,11 @@ export class PicoCalc {
 
   get uptimeMs() {
     return this.clock.nanos / 1e6;
+  }
+
+  /** Wall time the JIT has spent compiling (ms). */
+  get compileMs() {
+    return this.jit?.compileMs ?? 0;
   }
 
   setCpuHz(hz: number) {
@@ -224,7 +234,12 @@ export class PicoCalc {
     this.reset();
   }
 
+  /** Power-on reset (power button, Reset, loading firmware). */
   reset() {
+    // The watchdog scratch registers survive a watchdog reboot but not a power cycle. Boot loaders
+    // pass state through them: uf2loader starts the flashed app while its magic is there, so
+    // keeping them made it skip its menu (and the F5 / Up boot keys) after an app had been run.
+    this.mcu.watchdog.scratchData.fill(0);
     this.restartMcu();
     this.lcd.reset();
     this.southBridge.reset();

@@ -1,4 +1,5 @@
 import { IClock } from './clock/clock.js';
+import { RpArena } from './jit/rp-arena.js';
 import { SimulationClock } from './clock/simulation-clock.js';
 import { CortexM33Core } from './cortex-m33-core.js';
 import { DCP } from './dcp.js';
@@ -30,7 +31,7 @@ import {
 } from './peripherals/rp2350-misc.js';
 import { RPReset } from './peripherals/reset.js';
 import { RPSPI } from './peripherals/spi.js';
-import { RPIOQSPI } from './peripherals/ssi.js';
+import { RPIOQSPI, SpiFlash } from './peripherals/ssi.js';
 import { RPTBMAN } from './peripherals/tbman.js';
 import { RPTimer } from './peripherals/timer.js';
 import { RPUART } from './peripherals/uart.js';
@@ -192,8 +193,14 @@ export class RP2350 extends RP2040 {
   // off), replacing its RP2040 parts; the constructor below then re-does the wiring that used them.
   override readonly bootrom = new Uint32Array(ROM_SIZE / 4);
   private readonly romView = new DataView(this.bootrom.buffer);
-  override readonly sram = new Uint8Array(520 * KB);
-  override readonly sramView = new DataView(this.sram.buffer);
+  /** SRAM, flash and the cores' registers in one WebAssembly.Memory, for wasm-compiled blocks. */
+  readonly arena = new RpArena();
+  override readonly sram = this.arena.sram;
+  override readonly sramView = new DataView(this.sram.buffer, this.sram.byteOffset, this.sram.length);
+  override readonly flash = this.arena.flash;
+  override readonly flash16 = new Uint16Array(this.flash.buffer, this.flash.byteOffset, this.flash.length >>> 1);
+  override readonly flashView = new DataView(this.flash.buffer, this.flash.byteOffset, this.flash.length);
+  override readonly spiFlash = new SpiFlash(this.flash);
   readonly xipSram = new Uint8Array(16 * KB);
   readonly xipSramView = new DataView(this.xipSram.buffer);
   psram: Uint8Array | null = null;
@@ -328,7 +335,13 @@ export class RP2350 extends RP2040 {
     this.resets.mask = 0x1fffffff;
     this.psm.bitsMask = 0x1ffffff;
     this.psm.proc1Bit = 1 << 24;
+    this.ssi.flash = this.spiFlash;
     this.qmi.cs0 = this.spiFlash;
+    for (const core of [this.core0, this.core1]) {
+      const regs = this.arena.registers(core.index);
+      regs.set(core.registers);
+      (core as { registers: Uint32Array }).registers = regs;
+    }
     if (this.options.psramSize) this.qmi.cs1 = new QmiPsram(this.options.psramSize);
     this.qmi.flashBytes = Math.min(this.flash.length, 16 * MB);
     this.core0.rawTimer = this.core1.rawTimer = this.timers[0];

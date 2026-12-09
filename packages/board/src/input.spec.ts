@@ -32,3 +32,15 @@ describe('keysForChar', () => {
     expect(missing).toEqual([]);
   });
 });
+
+describe('power-on reset', () => {
+  it('clears the watchdog scratch registers, which only survive a watchdog reboot', () => {
+    for (const module of ['pico', 'pico2'] as const) {
+      const board = new PicoCalc({ module });
+      // uf2loader leaves its magic here to start the flashed app instead of its menu.
+      board.mcu.watchdog.scratchData[3] = 0xe98cc638;
+      board.reset();
+      expect([...board.mcu.watchdog.scratchData]).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+  });
+});

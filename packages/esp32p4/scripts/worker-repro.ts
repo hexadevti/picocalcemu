@@ -20,7 +20,7 @@ let counting = false;
 
 const here = new URL('.', import.meta.url);
 const rom = new Uint8Array(readFileSync(new URL('../rom/esp32p4_rev300_rom.bin', here)));
-const fwPath = process.env.FW ?? new URL('../../web/public/firmware/emu8_picocalc_p4.bin', here);
+const fwPath = process.env.FW ?? 'C:/Users/lucia/repos/emu8/.picocalc-p4-build/emu8.ino.merged.bin';
 const fw = new Uint8Array(readFileSync(fwPath));
 const secs = Number(process.argv[2] ?? 5);
 const warm = Number(process.env.WARM ?? 2) * 1000;

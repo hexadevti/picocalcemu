@@ -36,6 +36,8 @@ export type FsResult = FatEntry[] | FatEntry | null | CardInfo | ArrayBuffer | n
 
 /** Messages from the UI thread to the emulator worker. */
 export type ToWorker =
+  /** The page has finished drawing: the worker may start downloading a new card's stock files. */
+  | { t: 'uiReady' }
   /** `firmware` is used when the module has no saved flash (or `fresh` is set). */
   | { t: 'boot'; module: ModuleId; firmware: ArrayBuffer; name: string; fresh?: boolean }
   /** Flashes an image picked on the PC, persists it and resets. */
@@ -46,7 +48,8 @@ export type ToWorker =
   | { t: 'pause'; paused: boolean }
   | { t: 'uart'; bytes: number[] }
   | { t: 'battery'; percent: number; charging: boolean }
-  | { t: 'audio'; enabled: boolean }
+  /** port: a channel straight to the audio worklet (sent once), so samples skip the UI thread. */
+  | { t: 'audio'; enabled: boolean; port?: MessagePort }
   | { t: 'speed'; factor: number }
   /** On: stretch simulated cycles so time keeps wall-clock pace on a slow host (default on). */
   | { t: 'realtimeClock'; on: boolean }
@@ -66,6 +69,8 @@ export type FromWorker =
   | { t: 'power'; on: boolean }
   | { t: 'battery-flash'; percent: number }
   | { t: 'card'; info: CardInfo }
+  /** Downloading the stock files onto a new or reformatted card (bytes; failed counts files). */
+  | { t: 'seed'; state: 'progress' | 'done'; done: number; total: number; files: number; failed: number }
   | { t: 'sd-activity'; write: boolean }
   | { t: 'fs-done'; id: number; ok: true; result: FsResult }
   | { t: 'fs-done'; id: number; ok: false; error: string; code: string }

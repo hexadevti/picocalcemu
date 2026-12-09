@@ -65,6 +65,9 @@ export interface ISPIDMAChannels {
   tx: DREQChannel;
 }
 
+/** Most frames one timed burst shifts (RPSPI.doTX), FIFO and DMA-pumped frames together. */
+const SPI_BURST_FRAMES = 64;
+
 export class RPSPI extends BasePeripheral implements Peripheral {
   readonly rxFIFO = new FIFO(8);
   readonly txFIFO = new FIFO(8);
@@ -165,14 +168,21 @@ export class RPSPI extends BasePeripheral implements Peripheral {
     if (this.timed && this.clockFrequency > 0) {
       // Timed: shift every queued frame in one burst that ends after their total transfer time, so
       // a DMA-fed stream costs one alarm per FIFO-full instead of one per frame. Stop where the
-      // RX FIFO would fill if an RX DMA channel is draining it (see above).
-      const rxLimit = this.rp2040.dma.isListening(this.dreq.rx)
-        ? this.rxFIFO.size - this.rxFIFO.itemCount
-        : this.txFIFO.size;
+      // RX FIFO would fill if an RX DMA channel is draining it (see above). The burst also pulls
+      // further frames straight from a TX DMA channel as the FIFO empties, up to SPI_BURST_FRAMES
+      // (a DMA-fed stream, like an LCD's or an SD card's): the frames and their decoding are the
+      // same, only the TX DMA's progress runs ahead by the burst's length. Frames for an RX DMA
+      // channel are bounded by what it still takes, and finishBurst pumps it to make room for them.
+      const { dma } = this.rp2040;
+      const rxDrained = dma.isListening(this.dreq.rx);
+      const rxLimit = rxDrained
+        ? Math.min(SPI_BURST_FRAMES, this.rxFIFO.size - this.rxFIFO.itemCount + dma.pumpable(this.dreq.rx))
+        : SPI_BURST_FRAMES;
       this.busy = true;
       this.pendingNanos = 0;
       this.inTransmit = true;
-      while (!this.txFIFO.empty && this.pendingRx.length < rxLimit) {
+      while (this.pendingRx.length < rxLimit) {
+        if (this.txFIFO.empty && (!dma.pump(this.dreq.tx) || this.txFIFO.empty)) break;
         const count = this.pendingRx.length;
         this.onTransmit(this.txFIFO.pull());
         if (this.pendingRx.length === count) {
@@ -207,7 +217,10 @@ export class RPSPI extends BasePeripheral implements Peripheral {
 
   private finishBurst() {
     const rx = this.pendingRx;
+    const { dma } = this.rp2040;
     for (let i = 0; i < rx.length; i++) {
+      // A burst longer than the FIFO (doTX) relies on its RX DMA channel taking frames as they come.
+      if (this.rxFIFO.full) dma.pump(this.dreq.rx);
       if (!this.rxFIFO.full) {
         this.rxFIFO.push(rx[i]);
       } else {

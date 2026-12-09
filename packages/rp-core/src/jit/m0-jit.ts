@@ -340,11 +340,14 @@ export class M0Jit {
   onCompile: ((start: number, source: string) => void) | null = null;
   /** Compiled blocks, for statistics. */
   compiled = 0;
+  /** Wall time spent compiling blocks (ms), so a host's pacing can tell it from running them. */
+  compileMs = 0;
 
   constructor(readonly rp2040: RP2040) {
     this.sram = new Region(RAM_START_ADDRESS, rp2040.sram.length);
     this.flash = new Region(FLASH_START_ADDRESS, rp2040.flash.length);
-    this.codePages = new Uint8Array(rp2040.sram.length >> 8);
+    const arena = (rp2040 as { arena?: { codePages: Uint8Array } }).arena;
+    this.codePages = arena ? arena.codePages : new Uint8Array(rp2040.sram.length >> 8);
     this.sramView = new DataView(rp2040.sram.buffer, rp2040.sram.byteOffset, rp2040.sram.length);
     this.flashView = new DataView(rp2040.flash.buffer, rp2040.flash.byteOffset, rp2040.flash.length);
     rp2040.codePages = this.codePages;
@@ -365,6 +368,8 @@ export class M0Jit {
   flushFlash() {
     if (!this.flashUsed) return;
     this.flashUsed = false;
+    // Invalidate too, so exits linked to them (and their wasm functions) let go.
+    for (const p of this.flash.pages) if (p) for (const b of p.blocks) if (b) b.valid = false;
     this.flash.clear();
     for (const b of this.other.values()) b.valid = false;
     this.other.clear();
@@ -455,18 +460,25 @@ export class M0Jit {
    */
   lnk: (Block | null)[] | null = null;
   lnkK = 0;
+  /** As lnk, for blocks compiled to wasm: the arena address of their link slot (0: none). */
+  wlnk = 0;
+
+  /** Links the wasm link slot at `slot` to block `b` (M33Jit). */
+  protected linkWasm(_slot: number, _b: Block) {}
 
   step(core: CortexM0Core, limit: number): number {
     const R = core.registers;
     let total = 0;
     let prev: Block | null = null;
     this.lnk = null;
+    this.wlnk = 0;
     // Run blocks back to back until the budget is spent or the core stops.
     for (;;) {
       if (core.interruptsUpdated && core.checkForInterrupts()) {
         core.waiting = false;
         prev = null;
         this.lnk = null;
+        this.wlnk = 0;
       }
       if (this.itCheck && (core as unknown as { itstate: number }).itstate !== 0) {
         return total > 0 ? total : this.interpret(core, limit);
@@ -488,6 +500,10 @@ export class M0Jit {
       if (L !== null) {
         L[this.lnkK] = b;
         this.lnk = null;
+      }
+      if (this.wlnk !== 0) {
+        this.linkWasm(this.wlnk, b);
+        this.wlnk = 0;
       }
       total += b.fn!(core, limit - total, 0);
       if (total >= limit || core.waiting || M0Jit.maxInsns === 1) return total;
@@ -544,7 +560,9 @@ export class M0Jit {
         hot = h >= M0Jit.hot;
       }
       if (hot) {
+        const t = performance.now();
         b = this.compile(pc);
+        this.compileMs += performance.now() - t;
         if (page) page.blocks[slot] = b;
         else this.other.set(pc, b);
       }

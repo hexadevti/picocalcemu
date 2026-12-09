@@ -187,10 +187,10 @@ export class Esp32P4 {
       bus.attach(arena.i32, PT, WPT, WATCH);
       const wjit = new WasmJit(arena, bus);
       this.jit = wjit;
-      host = { bus, wjit, regs: (k) => arena.regs(k) };
+      host = { bus, wjit, regs: (k) => arena.regs(k), onCycleWait: (h, n) => this.cycleWait(h, n) };
     } else {
       this.jit = new RvJit();
-      host = { bus, jit: Esp32P4.jit ? this.jit : undefined };
+      host = { bus, jit: Esp32P4.jit ? this.jit : undefined, onCycleWait: (h, n) => this.cycleWait(h, n) };
     }
     bus.onCodeWrite = (m, off) => this.jit.invalidate(m, off);
     bus.onRemap = () => this.jit.flush();
@@ -546,6 +546,14 @@ export class Esp32P4 {
       this.parkUntil[c] = this.time() + len;
       h.requestYield();
     }
+  }
+
+  /** A core fast-forwarded through `cycles` cycles of an mcycle delay loop: park it that long. */
+  private cycleWait(h: Hart, cycles: number) {
+    const c = this.harts.indexOf(h);
+    const len = this.speed >= 1 ? cycles : Math.floor(cycles / this.speed);
+    this.parkUntil[c] = Math.max(this.parkUntil[c], this.time() + len);
+    h.requestYield();
   }
 
   private initSystimer() {

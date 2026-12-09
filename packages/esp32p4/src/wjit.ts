@@ -717,7 +717,19 @@ export class WasmJit {
   }
 
   /** Compiles a region for `entries` (all startable when they got hot; they may be in several Mems). */
+  /** Wall time spent compiling regions (ms), so a host's pacing can tell it from running them. */
+  compileMs = 0;
+
   private compile(entries: number[], bus: Bus): WBlock | null {
+    const t = performance.now();
+    try {
+      return this.compileRegion(entries, bus);
+    } finally {
+      this.compileMs += performance.now() - t;
+    }
+  }
+
+  private compileRegion(entries: number[], bus: Bus): WBlock | null {
     const mem = bus.page(entries[0])!.m;
     const idx = this.allocIdx();
     const g = new Gen(entries, idx);

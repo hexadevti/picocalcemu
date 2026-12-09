@@ -14,9 +14,10 @@ let board: Board | null = null;
 let moduleId: ModuleId = 'pico';
 let paused = false;
 let audioEnabled = false;
+/** Straight to the audio worklet, when the UI thread handed one over. */
+let audioPort: MessagePort | null = null;
 let speed = 1;
 let lastFrame = -1;
-let lastTick = 0;
 let statCycles = 0;
 let statSim = 0;
 let statAt = 0;
@@ -26,13 +27,12 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 const SLICE_MS = 10;
 /** Longest a boot waits for the SD card before starting without it. */
 const CARD_WAIT_MS = 1500;
-const MAX_CATCHUP_MS = 50;
+/** How far simulated time may lag the wall clock and still be caught up (see tick()). */
+const MAX_BEHIND_MS = 20;
 /** Share of the worker's time the emulation may use when sizing the time scale. */
-const HOST_BUDGET = 0.8;
+const HOST_BUDGET = 0.7;
 /** Keep simulated time in step with the wall clock by stretching cycles (PicoCalc.timeScale). */
 let realtimeClock = true;
-/** Smoothed host throughput, simulated cycles per wall-clock millisecond. */
-let hostRate = 0;
 
 function post(msg: FromWorker, transfer: Transferable[] = []) {
   self.postMessage(msg, transfer);
@@ -88,6 +88,7 @@ async function boot(msg: ToWorker & { t: 'boot' }) {
   }
   board = b;
   moduleId = msg.module;
+  bootedFromSaved = !!saved;
   flashName = saved ? saved.name : msg.name;
   watchFlashWrites(b, msg.module);
   // Give the card a moment so firmware that probes it at boot finds it, but never hold the screen
@@ -100,8 +101,9 @@ async function boot(msg: ToWorker & { t: 'boot' }) {
   post({ t: 'booted', module: msg.module, firmware: saved ? saved.name : msg.name, fromFlash: !!saved });
   post({ t: 'power', on: true });
   post({ t: 'backlight', lcd: b.southBridge.lcdBacklight, keyboard: b.southBridge.keyboardBacklight });
-  lastTick = performance.now();
+  resetLine();
   schedule();
+  tryAutoFlash();
 }
 
 /** Writes an image into the running module's flash, persists it and resets. */
@@ -133,7 +135,43 @@ async function flashImage(image: Uint8Array, name: string) {
 
 // ---- SD card ------------------------------------------------------------------------------
 
+/** Reads a response body, reporting each chunk's size as it arrives. */
+async function readBody(res: Response, onBytes: (n: number) => void): Promise<Uint8Array> {
+  const len = Number(res.headers.get('content-length')) || 0;
+  if (!res.body) {
+    const data = new Uint8Array(await res.arrayBuffer());
+    onBytes(data.length);
+    return data;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.length;
+    onBytes(value.length);
+  }
+  if (chunks.length === 1 && (!len || len === size)) return chunks[0];
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+// The page says when it has finished drawing (photo, fonts, firmware): the stock files are only
+// downloaded after that, so the progress screen never shows over a half-built page and the
+// 18 MB download does not slow the page's own loading. A card that already exists opens at once.
+let markUiReady!: () => void;
+const uiReady = new Promise<void>((r) => (markUiReady = r));
+
+/** Fills a freshly formatted card with the stock PicoCalc files, posting download progress. */
 async function seedCard(fs: Fat32) {
+  await uiReady;
   let index: { files: { path: string; size: number }[] };
   try {
     const res = await fetch('/seed/index.json');
@@ -142,23 +180,80 @@ async function seedCard(fs: Fat32) {
   } catch {
     return;
   }
-  for (const f of index.files) {
-    try {
-      const url = '/seed/files/' + f.path.split('/').map(encodeURIComponent).join('/');
-      const res = await fetch(url);
-      if (!res.ok) continue;
-      const data = new Uint8Array(await res.arrayBuffer());
-      const parent = f.path.split('/').slice(0, -1).join('/');
-      if (parent) fs.mkdirs(parent);
-      fs.writeFile(f.path, data);
-    } catch (e) {
-      console.warn('seed', f.path, e);
+  const total = index.files.reduce((n, f) => n + f.size, 0);
+  let done = 0;
+  let failed = 0;
+  let lastPost = 0;
+  const progress = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastPost < 100) return;
+    lastPost = now;
+    post({ t: 'seed', state: 'progress', done: Math.min(done, total), total, files: index.files.length, failed });
+  };
+  progress(true);
+
+  // A few downloads at a time: the files are small, so one at a time is mostly round trips.
+  // Writes stay one at a time (each writeFile runs to completion before the next await).
+  const queue = index.files.slice();
+  const worker = async () => {
+    for (let f = queue.shift(); f; f = queue.shift()) {
+      let got = 0;
+      try {
+        const url = '/seed/files/' + f.path.split('/').map(encodeURIComponent).join('/');
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await readBody(res, (n) => {
+          got += n;
+          done += n;
+          progress();
+        });
+        const parent = f.path.split('/').slice(0, -1).join('/');
+        if (parent) fs.mkdirs(parent);
+        fs.writeFile(f.path, data);
+      } catch (e) {
+        failed++;
+        console.warn('seed', f.path, e);
+      }
+      // Count the file as finished whatever its body length was (compressed, short or failed).
+      done += f.size - got;
+      progress();
     }
-  }
+  };
+  await Promise.all(Array.from({ length: 4 }, worker));
+  post({ t: 'seed', state: 'done', done: total, total, files: index.files.length, failed });
 }
 
-const cardReady: Promise<Card | null> = Card.open(seedCard).then(
+// After the first download of the stock files (a new card), the Pico gets the PicoCalc
+// bootloader from the card, so it starts at the firmware menu as a new device does.
+// Only an RP2040 module running its default firmware (nothing saved in its flash) is flashed;
+// if another module is running, it waits until the Pico is chosen (in this visit only).
+const AUTO_FLASH = 'bootloader_pico.uf2';
+let autoFlashPending = false;
+/** Whether the running board came from saved flash (then it is never overwritten). */
+let bootedFromSaved = false;
+
+function tryAutoFlash() {
+  if (!autoFlashPending) return;
+  const b = board;
+  if (!b || b.module.chip !== 'rp2040' || bootedFromSaved) return;
+  autoFlashPending = false;
+  fsChain = fsChain.then(async () => {
+    const card = await cardReady;
+    if (!card || board !== b || !card.stat(AUTO_FLASH)) return;
+    try {
+      await flashImage(card.readAll(AUTO_FLASH), AUTO_FLASH);
+    } catch (e) {
+      post({ t: 'error', message: `auto flash ${AUTO_FLASH}: ${e instanceof Error ? e.message : String(e)}` });
+    }
+  });
+}
+
+const cardReady: Promise<Card | null> = Card.open(async (fs) => {
+  await seedCard(fs);
+  autoFlashPending = true;
+}).then(
   (card) => {
+    queueMicrotask(tryAutoFlash);
     let lastActivity = 0;
     card.onChange = () => post({ t: 'card', info: card.info() });
     card.onActivity = (write) => {
@@ -254,41 +349,77 @@ function queueFs(id: number, op: FsOp) {
   });
 }
 
-function schedule() {
-  if (timer === null) {
-    timer = setTimeout(tick, 0);
-  }
+// The next tick runs through a MessageChannel: setTimeout(0) is clamped (4 ms when nested, more on
+// some hosts), and those idle gaps added up to lost simulated time and audio dropouts.
+const wake = new MessageChannel();
+wake.port1.onmessage = () => tick();
+let scheduled = false;
+
+function schedule(delayMs = 0) {
+  if (scheduled) return;
+  scheduled = true;
+  if (delayMs > 0) timer = setTimeout(tick, delayMs);
+  else wake.port2.postMessage(null);
+}
+
+/**
+ * Simulated time follows a line drawn on the wall clock (lineSim at lineWall, advancing at `speed`).
+ * The board never runs ahead of it, so its pace is steady instead of bursting above real time to
+ * catch up (which overfills the audio queue: the song speeds up and skips). It may fall at most
+ * MAX_BEHIND_MS behind; beyond that the line moves back and the time is dropped.
+ */
+let lineWall = 0;
+let lineSim = 0;
+
+function resetLine() {
+  lineWall = performance.now();
+  lineSim = board ? board.uptimeMs : 0;
 }
 
 function tick() {
+  scheduled = false;
   timer = null;
   const b = board;
   if (!b) return;
   const now = performance.now();
-  let wanted = (now - lastTick) * speed;
-  lastTick = now;
   if (paused) {
-    schedule();
+    resetLine();
+    schedule(20);
     return;
   }
-  wanted = Math.min(Math.max(wanted, 1), MAX_CATCHUP_MS);
+  let wanted = lineSim + (now - lineWall) * speed - b.uptimeMs;
+  if (wanted > MAX_BEHIND_MS) {
+    lineSim -= wanted - MAX_BEHIND_MS;
+    wanted = MAX_BEHIND_MS;
+  }
+  if (wanted < 0.25) {
+    // Ahead of the line: sleep until it catches up.
+    schedule(Math.max(1, -wanted / speed));
+    return;
+  }
   const t0 = performance.now();
   const simBefore = b.uptimeMs;
+  const compileBefore = b.compileMs;
   let cycles = 0;
   try {
     // Run in short slices so the worker stays responsive to key events.
-    while (b.uptimeMs - simBefore < wanted && performance.now() - t0 < SLICE_MS * 2) {
-      cycles += b.runFor(Math.min(SLICE_MS, wanted));
+    for (let left = wanted; left > 0.01 && performance.now() - t0 < SLICE_MS * 2; left = wanted - (b.uptimeMs - simBefore)) {
+      cycles += b.runFor(Math.min(SLICE_MS, left));
     }
   } catch (e) {
     post({ t: 'error', message: e instanceof Error ? `${e.message}\n${e.stack}` : String(e) });
     board = null;
     return;
   }
-  const real = performance.now() - t0;
-  if (realtimeClock) adjustTimeScale(b, cycles, real);
+  const sim = b.uptimeMs - simBefore;
+  if (realtimeClock) {
+    // JIT compiling is a one-off cost a slower CPU would not save (it only stretches boot, when
+    // most of it happens): it is not load. (compileMs starts over when a P4's SoC is rebuilt.)
+    const compile = Math.max(0, b.compileMs - compileBefore);
+    adjustTimeScale(b, Math.max(0, performance.now() - t0 - compile), sim);
+  }
   statCycles += cycles;
-  statSim += b.uptimeMs - simBefore;
+  statSim += sim;
 
   flush(b);
 
@@ -308,19 +439,59 @@ function tick() {
   schedule();
 }
 
+let busyReal = 0;
+let busySim = 0;
+let windowAt = 0;
+/** Window over which adjustTimeScale() measures the load (wall ms). */
+const LOAD_WINDOW_MS = 250;
+/**
+ * Most the clock is ever slowed (CPU MHz = nominal / MAX_TIME_SCALE at worst). Part of what a
+ * simulated ms costs does not shrink with the clock (JIT work, SD and flash I/O, timers, LCD), so
+ * past some point slowing the CPU only makes the firmware crawl: a heavy stretch (boot, a flash)
+ * drove the clock to 1 MHz and it took tens of seconds to climb back. Beyond the cap the board
+ * runs below real time instead, and recovers as soon as the load passes. (pico-386 booting DOS:
+ * x86 progress per wall second was about the same at /1 and /4 but halved at /8.)
+ */
+const MAX_TIME_SCALE = 4;
+/**
+ * Windows at the cap still over budget before the slowdown is given up as futile, and how long
+ * (wall ms) the full clock is then kept. A slower clock only pays (in pacing: audio, timers) when it
+ * reaches real time; when even the cap cannot, it just takes cycles from the firmware, so the board
+ * runs at its real clock below real time, which gets more done (a heavy emulator, pico-386).
+ */
+const FUTILE_WINDOWS = 3;
+const FUTILE_HOLD_MS = 5000;
+let futileWindows = 0;
+let futileUntil = 0;
+
 /**
  * When the host cannot execute the CPU's cycles as fast as real hardware, charges each cycle more
  * simulated time so the board keeps wall-clock pace: the firmware sees a slower CPU instead of
- * slower time. Sized from the measured throughput, with headroom for the rest of the worker.
+ * slower time. Feedback on what matters, the wall time one simulated ms costs, aimed at
+ * HOST_BUDGET over windows of LOAD_WINDOW_MS of wall time (of busy time, the windows of a mostly
+ * idle worker lasted seconds, and recovery with them). Slows down quickly; near the budget it
+ * speeds back up slowly, since a dip falls behind real time and the audio drops, but well under it
+ * (the slowdown outlived its cause) it heads straight for ~90% of the budget.
  */
-function adjustTimeScale(b: Board, cycles: number, realMs: number) {
-  if (realMs < 2) return;
-  const rate = cycles / realMs;
-  hostRate = hostRate ? hostRate * 0.8 + rate * 0.2 : rate;
-  const needed = (b.cpuHz / 1000) * speed; // cycles per wall ms at full clock
-  const target = Math.max(1, needed / (hostRate * HOST_BUDGET));
-  // Move gradually so a burst of sleep (cheap cycles) does not swing the clock around.
-  b.timeScale = b.timeScale * 0.7 + target * 0.3;
+function adjustTimeScale(b: Board, realMs: number, simMs: number) {
+  busyReal += realMs;
+  busySim += simMs;
+  const now = performance.now();
+  if (!windowAt) windowAt = now;
+  if (now - windowAt < LOAD_WINDOW_MS || busySim < 1) return;
+  const load = (busyReal * speed) / busySim / HOST_BUDGET;
+  busyReal = busySim = 0;
+  windowAt = now;
+  if (now < futileUntil) return;
+  futileWindows = load > 1 && b.timeScale >= MAX_TIME_SCALE ? futileWindows + 1 : 0;
+  if (futileWindows >= FUTILE_WINDOWS) {
+    futileWindows = 0;
+    futileUntil = now + FUTILE_HOLD_MS;
+    b.timeScale = 1;
+    return;
+  }
+  const f = load > 1 ? Math.min(load, 1.5) : load < 0.8 ? Math.max(load / 0.9, 0.7) : load ** 0.25;
+  b.timeScale = Math.min(Math.max(b.timeScale * f, 1), MAX_TIME_SCALE);
 }
 
 const frameBuffer = new Uint32Array(LCD_WIDTH * LCD_HEIGHT);
@@ -345,7 +516,8 @@ function flush(b: Board) {
   if (audioEnabled) {
     const samples = b.audio.drain();
     if (samples.length) {
-      post({ t: 'audio', samples }, [samples.buffer]);
+      if (audioPort) audioPort.postMessage(samples, [samples.buffer]);
+      else post({ t: 'audio', samples }, [samples.buffer]);
     }
   }
 }
@@ -353,6 +525,9 @@ function flush(b: Board) {
 self.onmessage = (ev: MessageEvent<ToWorker>) => {
   const msg = ev.data;
   switch (msg.t) {
+    case 'uiReady':
+      markUiReady();
+      break;
     case 'boot':
       boot(msg).catch((e) => post({ t: 'error', message: String(e) }));
       break;
@@ -386,6 +561,7 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
       break;
     case 'audio':
       audioEnabled = msg.enabled;
+      if (msg.port) audioPort = msg.port;
       if (board) {
         board.audio.enabled = msg.enabled;
         board.audio.drain();
@@ -397,6 +573,7 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
       break;
     case 'speed':
       speed = msg.factor;
+      resetLine();
       break;
   }
 };

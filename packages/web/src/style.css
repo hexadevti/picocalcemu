@@ -150,6 +150,53 @@ body.fullscreen .device {
 .vol-osd[hidden] {
   display: none;
 }
+
+/* SD card download: placed over the LCD by main.ts (fixed, so it follows the LCD in every layout). */
+.seed-osd {
+  position: fixed;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 9%;
+  box-sizing: border-box;
+  background: rgba(8, 9, 10, 0.88);
+  color: #e8e8e8;
+  font: 500 13px/1.3 system-ui, sans-serif;
+  text-align: center;
+  pointer-events: none;
+  transition: opacity 0.4s;
+}
+.seed-osd[hidden] {
+  display: none;
+}
+.seed-osd.finished {
+  opacity: 0;
+}
+.seed-title {
+  font-weight: 600;
+  font-size: 15px;
+}
+.seed-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: #2a2e31;
+  overflow: hidden;
+}
+.seed-bar span {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: #50e678;
+  border-radius: 4px;
+  transition: width 0.15s linear;
+}
+.seed-text {
+  color: #a9adb0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .vol-bar {
   width: 90px;
   height: 6px;
@@ -597,10 +644,26 @@ button:hover,
   }
 }
 
+/* Nothing on the device side of the page is selectable text: clicking, dragging or double-clicking
+   the screen, the keys or the buttons must never start a selection (main.ts also cancels
+   selectstart outside the panel and Help). */
+.stage,
+.stage *,
+.phone-bar,
+.phone-bar *,
+.phone-head,
+.phone-head * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
 /* ---- Small screens (phones) ---------------------------------------------------------------- */
 /* The device fills the screen; the side panel becomes a sheet opened with the Options button. */
 
-.options-btn,
+.phone-bar,
+.phone-head,
+.full-btn,
 .panel-close {
   display: none;
 }
@@ -632,7 +695,7 @@ button:hover,
     align-items: center;
     justify-content: center;
   }
-  /* Portrait: the device is centred above a strip kept free for the Options button. */
+  /* The device is centred above a strip kept free for the button bar. */
   .app,
   body.fullscreen .app {
     padding-bottom: calc(52px + env(safe-area-inset-bottom));
@@ -642,15 +705,19 @@ button:hover,
     width: min(100vw - 8px, (100dvh - 56px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * 955 / 1580);
     filter: none;
   }
-  .options-btn {
-    display: block;
+  .phone-bar {
+    display: flex;
+    gap: 8px;
     position: fixed;
     z-index: 20;
     left: 50%;
     bottom: calc(8px + env(safe-area-inset-bottom));
     transform: translateX(-50%);
+  }
+  .phone-bar button {
     padding: 8px 18px;
     font-size: 14px;
+    white-space: nowrap;
     border-radius: 20px;
     background: rgba(44, 49, 52, 0.92);
     box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
@@ -677,7 +744,7 @@ button:hover,
   body.panel-open .panel > * {
     flex-shrink: 0;
   }
-  body.panel-open .options-btn {
+  body.panel-open .phone-bar {
     display: none;
   }
   .panel-head {
@@ -718,21 +785,192 @@ button:hover,
   }
 }
 
-/* Landscape phones: the device is height-bound, so the Options button goes beside it. */
-@media (orientation: landscape) and (max-height: 520px) and (pointer: coarse) {
-  .app,
-  body.fullscreen .app {
-    padding-bottom: env(safe-area-inset-bottom);
-  }
+/* Touch devices (phones) only: the case (925 wide inside the 955 photo) spans the screen's width,
+   so the photo's transparent margin falls off-screen. The Options button stays below the device. */
+@media (pointer: coarse) and (max-width: 760px), (pointer: coarse) and (max-height: 520px) {
   .device,
   body.fullscreen .device {
-    width: min(100vw - 140px, (100dvh - 8px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * 955 / 1580);
+    flex: none;
+    width: min(
+      100vw * 955 / 925,
+      (100dvh - 56px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * 955 / 1580
+    );
   }
-  .options-btn {
-    left: auto;
-    right: calc(10px + env(safe-area-inset-right));
-    bottom: auto;
-    top: calc(10px + env(safe-area-inset-top));
-    transform: none;
+  /* The volume wheel's place is at the photo's left edge, mostly off-screen here: make it a
+     finger-sized strip inside the case (!important: skin.ts places it with inline styles). */
+  .vol-wheel {
+    left: calc(14 / 955 * 100%) !important;
+    top: calc(140 / 1580 * 100%) !important;
+    width: calc(88 / 955 * 100%) !important;
+    height: calc(240 / 1580 * 100%) !important;
+    background-color: rgba(255, 255, 255, 0.1);
+    -webkit-mask: linear-gradient(90deg, #000 0 40%, transparent 40%);
+    mask: linear-gradient(90deg, #000 0 40%, transparent 40%);
+  }
+}
+
+/* Phone full screen (the Full screen button, phones only): the photo's frame is dropped. The LCD
+   takes the screen's width, and the photo's keyboard area (photo px 78–872 × 840–1472) is stretched
+   over everything between the LCD and the button bar. .stage is the keyhole: .device is sized and
+   shifted inside it so that only the keyboard area shows, and the LCD is lifted out as a fixed box. */
+@media (pointer: coarse) and (max-width: 760px), (pointer: coarse) and (max-height: 520px) {
+  .full-btn {
+    display: block;
+  }
+  /* Touching or holding the device, its buttons or the logo must not select text or open the
+     iOS callout. Text in the Options sheet and in Help stays selectable. */
+  body {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .panel input,
+  .panel pre,
+  .help {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  body.phone-full {
+    --top: env(safe-area-inset-top);
+    --vh: calc(100dvh - var(--top) - env(safe-area-inset-bottom) * 0.35);
+    --bar: 50px; /* bottom strip: Options, Exit full screen */
+    --head: 30px; /* top strip: logo, ON/OFF */
+    --head-x: 0px;
+    --head-w: 100vw;
+    /* Full width, unless that would leave the keyboard less than 0.58 × the width in height. */
+    --side: 14px; /* grey case left showing on each side of the screen */
+    --bz: 1px; /* black bezel around the LCD */
+    --lcd: min(100vw - 2 * (var(--side) + var(--bz)), var(--vh) - var(--bar) - var(--head) - 58vw - 2 * var(--bz));
+    --kb-w: 100vw;
+    --kb-h: calc(var(--vh) - var(--bar) - var(--head) - var(--lcd) - 2 * var(--bz));
+    --kb-x: 0px;
+    --kb-y: calc(var(--top) + var(--head) + var(--lcd) + 2 * var(--bz));
+    --lcd-x: calc((100vw - var(--lcd)) / 2);
+    --lcd-y: calc(var(--top) + var(--head) + var(--bz));
+    background: #41484a; /* the case's colour */
+  }
+  /* The buttons drop into the bottom safe area (the iPhone's home-indicator zone), stopping
+     just above the indicator itself, which leaves a clear gap under the keyboard. */
+  body.phone-full .phone-bar {
+    bottom: calc(3px + env(safe-area-inset-bottom) * 0.35);
+  }
+  body.phone-full .stage {
+    display: block;
+    position: fixed;
+    left: var(--kb-x);
+    top: var(--kb-y);
+    width: var(--kb-w);
+    /* Pinned to the real bottom edge, not computed from 100dvh: iOS Safari can report a dvh
+       shorter than the area it actually shows, which left a gap under the keyboard. */
+    bottom: calc(var(--bar) + env(safe-area-inset-bottom) * 0.35);
+    overflow: hidden;
+  }
+  body.phone-full .device {
+    position: absolute;
+    /* Percentages of .stage, so the keyboard area always covers it exactly. */
+    left: calc(100% * -78 / 794);
+    top: calc(100% * -840 / 632);
+    width: calc(100% * 955 / 794);
+    height: calc(100% * 1580 / 632);
+    aspect-ratio: auto;
+    /* A filter would make .device the containing block of the fixed LCD. */
+    filter: none !important;
+  }
+  /* !important: skin.ts places the LCD with inline styles. */
+  body.phone-full #lcd {
+    position: fixed;
+    left: var(--lcd-x) !important;
+    top: var(--lcd-y) !important;
+    width: var(--lcd) !important;
+    height: var(--lcd) !important;
+    border-radius: 1px;
+    box-shadow: 0 0 0 var(--bz) #08090a;
+  }
+
+  /* Top strip, as on the case: clockwork logo on the left, ON/OFF on the right. The power button
+     and the volume wheel live in .device; like the LCD they are lifted out as fixed boxes
+     (!important: skin.ts places them with inline styles). */
+  body.phone-full .phone-head {
+    display: flex;
+    align-items: center;
+    position: fixed;
+    left: var(--head-x);
+    top: var(--top);
+    width: var(--head-w);
+    height: var(--head);
+    padding-left: 10px;
+    box-sizing: border-box;
+    pointer-events: none;
+  }
+  /* The logo's pill is cut out of the photo (photo px 127–305 × 45–79) and rounded, so none of
+     the photo's lighter case colour around it shows. */
+  .phone-head .logo {
+    height: 20px;
+    aspect-ratio: 179 / 35;
+    border-radius: 999px;
+    background: url('/picocalc.webp') calc(127 / (955 - 179) * 100%) calc(45 / (1580 - 35) * 100%) /
+      calc(955 / 179 * 100%) calc(1580 / 35 * 100%) no-repeat;
+  }
+  body.phone-full .power-btn {
+    position: fixed;
+    left: calc(var(--head-x) + var(--head-w) - 78px) !important;
+    top: calc(var(--top) + 3px) !important;
+    width: 70px !important;
+    height: calc(var(--head) - 6px) !important;
+    border: 1px solid rgba(0, 0, 0, 0.35);
+    border-radius: 14px;
+    background: rgba(0, 0, 0, 0.18);
+    color: #d5dada;
+    font: 600 11px/1 system-ui, sans-serif;
+  }
+  body.phone-full .power-btn::before {
+    content: 'ON/OFF';
+  }
+  /* The volume wheel keeps its place on the left side, by the top of the screen: a ridged strip in
+     the grey border left of the LCD. Its touch area reaches 18px over the LCD so a finger can
+     grab it, but the mask paints only the part in the border, so nothing covers the picture. */
+  body.phone-full .vol-wheel {
+    position: fixed;
+    left: calc(var(--lcd-x) - var(--bz) - var(--side)) !important;
+    top: calc(var(--lcd-y) + var(--lcd) * 0.08) !important;
+    width: calc(var(--side) + 18px) !important;
+    height: calc(var(--lcd) * 0.3) !important;
+    border-radius: 0;
+    background-color: rgba(0, 0, 0, 0.3);
+    -webkit-mask: linear-gradient(90deg, transparent 0 2px, #000 2px calc(var(--side) - 2px), transparent calc(var(--side) - 2px));
+    mask: linear-gradient(90deg, transparent 0 2px, #000 2px calc(var(--side) - 2px), transparent calc(var(--side) - 2px));
+  }
+  body.phone-full .vol-osd {
+    position: fixed;
+    left: 50%;
+    top: calc(var(--lcd-y) + 12px);
+    transform: translateX(-50%);
+  }
+}
+/* Landscape: LCD on the left at the screen's height, keyboard and button bar on the right. */
+@media (pointer: coarse) and (orientation: landscape) and (max-height: 520px) {
+  body.phone-full {
+    --vw: calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right));
+    --lcd: min(var(--vh) - 2 * var(--bz), var(--vw) * 0.55);
+    --kb-w: calc(var(--vw) - var(--lcd) - 2 * var(--bz) - 2 * var(--side));
+    --kb-h: calc(var(--vh) - var(--bar) - var(--head));
+    --kb-x: calc(env(safe-area-inset-left) + var(--lcd) + 2 * var(--bz) + 2 * var(--side));
+    --kb-y: calc(var(--top) + var(--head));
+    --head-x: var(--kb-x);
+    --head-w: var(--kb-w);
+    --lcd-x: calc(env(safe-area-inset-left) + var(--side) + var(--bz));
+    --lcd-y: calc(var(--top) + (var(--vh) - var(--lcd)) / 2);
+  }
+  body.phone-full .phone-bar {
+    left: calc(var(--kb-x) + var(--kb-w) / 2);
+  }
+}
+/* iPhone, portrait: the status bar (time, carrier) is drawn over the top of the page without being
+   reported as a safe-area inset, so the LCD starts a little lower. iOS Safari only. */
+@supports (-webkit-touch-callout: none) {
+  @media (pointer: coarse) and (orientation: portrait) {
+    body.phone-full {
+      --top: calc(env(safe-area-inset-top) + 6px);
+    }
   }
 }

@@ -18,6 +18,7 @@ import { RPTimer } from '../peripherals/timer.js';
 import { FLASH_START_ADDRESS, RAM_START_ADDRESS } from '../rp2040.js';
 import type { RP2350 } from '../rp2350.js';
 import { type Block, M0Jit, condExpr, condFlags } from './m0-jit.js';
+import { RpBlock, WasmBackend } from './m33-wasm.js';
 
 const FN = 1;
 const FZ = 2;
@@ -68,6 +69,13 @@ function popcount(x: number) {
   let n = 0;
   for (; x; x &= x - 1) n++;
   return n;
+}
+
+/** The registers below `n` set in `list`, lowest first. */
+function bits(list: number, n: number) {
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) if (list & (1 << i)) out.push(i);
+  return out;
 }
 
 function ror(v: number, n: number) {
@@ -575,6 +583,43 @@ class Gen {
     if (signed && size === 1) this.emit(`v = (v << 24) >> 24;`);
   }
 
+  /**
+   * LDM-style: loads words base, base+4... into registers `regs`, then (with `pc`) one more word
+   * into `v`. One alignment and range check covers the whole list; otherwise word by word.
+   */
+  loadMany(base: string, regs: number[], pc = false) {
+    const n = regs.length + (pc ? 1 : 0);
+    if (n >= 2) {
+      this.emit(`a = (${base}) | 0; if ((a & 3) === 0 && (o = (a - ${RAM_START_ADDRESS}) >>> 0) < ${this.sramLen - 4 * n + 1}) {`);
+      regs.forEach((r, i) => this.w(r, `S.getInt32(o + ${4 * i}, true)`));
+      if (pc) this.emit(`v = S.getInt32(o + ${4 * regs.length}, true);`);
+      this.emit('} else {');
+    }
+    regs.forEach((r, i) => {
+      this.load(4, `${base} + ${4 * i}`);
+      this.w(r, 'v');
+    });
+    if (pc) this.load(4, `${base} + ${4 * regs.length}`);
+    if (n >= 2) this.emit('}');
+  }
+
+  /** STM-style: stores `vals` to base, base+4...; one range check covers the whole list. */
+  storeMany(base: string, vals: string[]) {
+    const n = vals.length;
+    const fast = n >= 2 && !this.spin;
+    if (fast) {
+      this.hasStore = true;
+      this.emit(`a = (${base}) | 0; if ((o = (a - ${RAM_START_ADDRESS}) >>> 0) < ${this.sramLen - 4 * n + 1}) {`);
+      vals.forEach((v, i) => this.emit(`S.setInt32(o + ${4 * i}, ${v}, true);`));
+      this.emit(`if ((P[o >>> 8] | P[(o + ${4 * n - 1}) >>> 8]) !== 0) {`);
+      vals.forEach((_, i) => this.emit(`jit.written(o + ${4 * i}, 4);`));
+      this.emit('}');
+      this.emit('} else {');
+    }
+    vals.forEach((v, i) => this.store(4, `${base} + ${4 * i}`, v));
+    if (fast) this.emit('}');
+  }
+
   store(size: 1 | 2 | 4, addr: string, val: string) {
     this.hasStore = true;
     const lim = this.sramLen - size + 1;
@@ -718,6 +763,30 @@ export class M33Jit extends M0Jit {
     this.romSize = 0x8000;
     this.itCheck = true;
     rp2350.qmi.onTranslate = () => this.flushAll();
+    const arena = (rp2350 as { arena?: RP2350['arena'] }).arena;
+    if (arena && WasmBackend.enabled && typeof WebAssembly !== 'undefined')
+      this.wasm = new WasmBackend(this, rp2350, arena);
+  }
+
+  /** The wasm backend blocks compile to (null: JavaScript only). */
+  readonly wasm: WasmBackend | null = null;
+
+  /** Entries of a JavaScript block before it compiles to wasm (1: compile to wasm straight away). */
+  static wasmHot = 32;
+
+  /** Compiles a hot block to wasm; it runs from its next entry on. */
+  promote(b: RpBlock) {
+    const ws = b.wsrc;
+    b.wsrc = null;
+    if (!ws || !b.valid || !this.wasm) return;
+    const t = performance.now();
+    const fn = this.wasm.build(b, ws);
+    this.compileMs += performance.now() - t;
+    if (fn) b.fn = fn;
+  }
+
+  protected override linkWasm(slot: number, b: Block) {
+    this.wasm!.linkTo(slot, b);
   }
 
   protected override flashCode() {
@@ -943,7 +1012,9 @@ export class M33Jit extends M0Jit {
       if (!hot) branches--;
     }
     for (let j = spans.length - 2; j >= 0; j -= 2) if (spans[j] === spans[j + 1]) spans.splice(j, 2);
-    const block: Block = { fn: null, start, spans, valid: true, succPc: -1, succ: null, serial: ++this.serial };
+    const block: Block = this.wasm
+      ? new RpBlock(start, spans, ++this.serial, this.wasm)
+      : { fn: null, start, spans, valid: true, succPc: -1, succ: null, serial: ++this.serial };
     if (main.insns.length) {
       this.liveness(main.insns);
       block.fn = this.gen(main, start, block);
@@ -1076,35 +1147,78 @@ export class M33Jit extends M0Jit {
             : '') +
           `jit.lnk = L; jit.lnkK = ${k}; }`
         : '';
-    const fill = (s: string) =>
-      s.split(SPIN).join(spin).split(WB).join(wb).split(RL).join(rl).replace(CHAIN, link);
-    // The shared exit tails: every path of the body ends in a return or a break to one of them.
-    const tailH = g.tailH
-      ? `\n}\n${wb} core.cycles = c0 + x + ek; R[15] = ep; ${link('', 'H', 'el', 'x + ek')} return x + ek;`
-      : '';
-    const tailB = g.tailB
-      ? `\n}\n${wb} core.cycles = c0 + x + ek; core.jitBX(ev >>> 0); ` +
-        `{ const xc = core.cycles - c0; ${link('', 'I', 'el', 'xc')} return xc; }`
-      : '';
+    // The function body, with exits linked through `lk` (JavaScript, or the wasm __link intrinsic).
+    const body = (lk: typeof link) => {
+      const fill = (s: string) => s.split(SPIN).join(spin).split(WB).join(wb).split(RL).join(rl).replace(CHAIN, lk);
+      // The shared exit tails: every path of the body ends in a return or a break to one of them.
+      const tailH = g.tailH
+        ? `
+}
+${wb} core.cycles = c0 + x + ek; R[15] = ep; ${lk('', 'H', 'el', 'x + ek')} return x + ek;`
+        : '';
+      const tailB = g.tailB
+        ? `
+}
+${wb} core.cycles = c0 + x + ek; core.jitBX(ev >>> 0); ` +
+          `{ const xc = core.cycles - c0; ${lk('', 'I', 'el', 'xc')} return xc; }`
+        : '';
+      return (
+        `const R = core.registers; const c0 = core.cycles; let x = 0;
+` +
+        `let a = 0, o = 0, v = 0, t = 0, n = 0, res = 0, sh = 0, sc = false;
+` +
+        (regs.length ? `let ${regs.map((r) => `r${r} = R[${r}] | 0`).join(', ')};
+` : '') +
+        (flagsUsed.length ? `let ${flagsUsed.map((f) => `${f} = core.${f}`).join(', ')};
+` : '') +
+        (g.fp ? `const fs = core.s, ff = core.sf; let fa = 0, fb = 0, ft = 0, fq = 0;
+` : '') +
+        (g.tailH || g.tailB ? `let ek = 0, ep = 0, el = 0, ev = 0;
+` : '') +
+        (g.tailB ? `XB: {
+` : '') +
+        (g.tailH ? `XH: {
+` : '') +
+        (selfLoop ? `for (;;) {
+` : '') +
+        fill(code) +
+        (selfLoop ? `
+}` : '') +
+        tailH +
+        tailB
+      );
+    };
+    // Blocks start in JavaScript; one entered wasmHot times compiles to wasm (promote()).
+    let hot = '';
+    if (this.wasm && !g.fp && block instanceof RpBlock) {
+      const wlink = (_: string, kind: string, k: string, x: string) =>
+        linked
+          ? `if (${x} < limit && d < ${CHAIN_DEPTH} && !core.interruptsUpdated && !core.waiting) { ` +
+            `__link(${k}, ${x}, ${kind === 'I' ? 1 : 0}); }`
+          : '';
+      const ws = { body: body(wlink), links: linked ? g.links : 0, sides: g.sides };
+      if (M33Jit.wasmHot <= 1) {
+        const fn = this.wasm.build(block, ws);
+        if (fn) return fn;
+      } else {
+        block.wsrc = ws;
+        hot = `if (++B.hits === ${M33Jit.wasmHot}) jit.promote(B);
+`;
+      }
+    }
     const src =
-      `'use strict';\n` +
-      (linked && g.links ? `const L = [${'null, '.repeat(g.links)}];\n` : '') +
-      (g.sides ? `const SC = new Int32Array(${g.sides});\n` : '') +
-      `return function block_${start.toString(16)}(core, limit, d) {\n` +
-      `const R = core.registers; const c0 = core.cycles; let x = 0;\n` +
-      `let a = 0, o = 0, v = 0, t = 0, n = 0, res = 0, sh = 0, sc = false;\n` +
-      (regs.length ? `let ${regs.map((r) => `r${r} = R[${r}] | 0`).join(', ')};\n` : '') +
-      (flagsUsed.length ? `let ${flagsUsed.map((f) => `${f} = core.${f}`).join(', ')};\n` : '') +
-      (g.fp ? `const fs = core.s, ff = core.sf; let fa = 0, fb = 0, ft = 0, fq = 0;\n` : '') +
-      (g.tailH || g.tailB ? `let ek = 0, ep = 0, el = 0, ev = 0;\n` : '') +
-      (g.tailB ? `XB: {\n` : '') +
-      (g.tailH ? `XH: {\n` : '') +
-      (selfLoop ? `for (;;) {\n` : '') +
-      fill(code) +
-      (selfLoop ? `\n}` : '') +
-      tailH +
-      tailB +
-      `\n};`;
+      `'use strict';
+` +
+      (linked && g.links ? `const L = [${'null, '.repeat(g.links)}];
+` : '') +
+      (g.sides ? `const SC = new Int32Array(${g.sides});
+` : '') +
+      `return function block_${start.toString(16)}(core, limit, d) {
+` +
+      hot +
+      body(link) +
+      `
+};`;
     this.onCompile?.(start, src);
     const factory = new Function('jit', 'S', 'F', 'P', 'B', 'M', 'X', src);
     return factory(this, this.sramView, this.flashView, this.codePages, block, Mul, jitFP) as (
@@ -1310,15 +1424,9 @@ export class M33Jit extends M0Jit {
       const list = hw1 & 0xff;
       const count = popcount(list);
       g.emit(`let ${p} = ${g.r(13)};`);
-      let n = 0;
-      for (let i = 0; i < 8; i++) {
-        if (list & (1 << i)) {
-          g.load(4, `${p} + ${4 * n++}`);
-          g.w(i, 'v');
-        }
-      }
-      g.load(4, `${p} + ${4 * n}`);
-      g.w(13, `(${p} + ${4 * n + 4}) | 0`);
+      const regs = bits(list, 8);
+      g.loadMany(p, regs, true);
+      g.w(13, `(${p} + ${4 * regs.length + 4}) | 0`);
       return 1 + count;
     }
     // LDM(IA).W with the PC
@@ -1328,14 +1436,7 @@ export class M33Jit extends M0Jit {
     const count = popcount(list);
     g.emit(`let ${p} = ${g.r(Rn)};`);
     if (W && !(list & (1 << Rn))) g.w(Rn, `(${p} + ${4 * count}) | 0`);
-    let n = 0;
-    for (let i = 0; i < 15; i++) {
-      if (list & (1 << i)) {
-        g.load(4, `${p} + ${4 * n++}`);
-        g.w(i, 'v');
-      }
-    }
-    g.load(4, `${p} + ${4 * n}`);
+    g.loadMany(p, bits(list, 15), true);
     return 1 + count;
   }
 
@@ -1809,8 +1910,7 @@ export class M33Jit extends M0Jit {
         const p = `p${pc.toString(16)}`;
         g.emit(`let ${p} = (${g.r(13)} - ${4 * count}) | 0;`);
         g.w(13, p);
-        let n = 0;
-        for (let i = 0; i < 15; i++) if (list & (1 << i)) g.store(4, `${p} + ${4 * n++}`, g.r(i));
+        g.storeMany(p, bits(list, 15).map((i) => g.r(i)));
         g.extra = count;
         return;
       }
@@ -1818,15 +1918,10 @@ export class M33Jit extends M0Jit {
         const list = op & 0xff;
         const p = `p${pc.toString(16)}`;
         g.emit(`let ${p} = ${g.r(13)};`);
-        let n = 0;
-        for (let i = 0; i < 8; i++) {
-          if (list & (1 << i)) {
-            g.load(4, `${p} + ${4 * n++}`);
-            g.w(i, 'v');
-          }
-        }
-        g.w(13, `(${p} + ${4 * n}) | 0`);
-        g.extra = n;
+        const regs = bits(list, 8);
+        g.loadMany(p, regs);
+        g.w(13, `(${p} + ${4 * regs.length}) | 0`);
+        g.extra = regs.length;
         return;
       }
       case 'rev16x': {
@@ -1848,15 +1943,8 @@ export class M33Jit extends M0Jit {
         const count = popcount(list);
         const p = `p${pc.toString(16)}`;
         g.emit(`let ${p} = ${g.r(r8)};`);
-        let n = 0;
-        for (let i = 0; i < 8; i++) {
-          if (!(list & (1 << i))) continue;
-          if (tag === 'stm16') g.store(4, `${p} + ${4 * n++}`, g.r(i));
-          else {
-            g.load(4, `${p} + ${4 * n++}`);
-            g.w(i, 'v');
-          }
-        }
+        if (tag === 'stm16') g.storeMany(p, bits(list, 8).map((i) => g.r(i)));
+        else g.loadMany(p, bits(list, 8));
         if (tag === 'stm16' || !(list & (1 << r8))) g.w(r8, `(${p} + ${4 * count}) | 0`);
         g.extra = count;
         return;
@@ -1874,16 +1962,9 @@ export class M33Jit extends M0Jit {
         const wbv = ia ? `(${p} + ${4 * count}) | 0` : p;
         if (tag === 'ldm32') {
           if (W && !(list & (1 << Rn))) g.w(Rn, wbv);
-          let n = 0;
-          for (let i = 0; i < 15; i++) {
-            if (list & (1 << i)) {
-              g.load(4, `${p} + ${4 * n++}`);
-              g.w(i, 'v');
-            }
-          }
+          g.loadMany(p, bits(list, 15));
         } else {
-          let n = 0;
-          for (let i = 0; i < 15; i++) if (list & (1 << i)) g.store(4, `${p} + ${4 * n++}`, g.r(i));
+          g.storeMany(p, bits(list, 15).map((i) => g.r(i)));
           if (W) g.w(Rn, wbv);
         }
         g.extra = count;

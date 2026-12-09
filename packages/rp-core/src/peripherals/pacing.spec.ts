@@ -94,6 +94,29 @@ describe('timed SPI', () => {
     expect(rp.readUint32(SPI0 + 0x18) & 1).toBe(0); // RIS: no RX overrun
     for (let i = 0; i < N; i++) expect(rp.readUint8(0x20001000 + i)).toBe(i ^ 0xff);
   });
+
+  it('sends a TX-only DMA stream (an LCD) once and in order, at wire speed', () => {
+    const { clock, rp } = setup(false);
+    const N = 200;
+    const sent: number[] = [];
+    const spi = rp.spi[0];
+    spi.onTransmit = (v) => {
+      sent.push(v);
+      spi.completeTransmit(0);
+    };
+    for (let i = 0; i < N; i++) rp.writeUint8(0x20000000 + i, i);
+    rp.writeUint32(DMA + 0x00, 0x20000000);
+    rp.writeUint32(DMA + 0x04, SSPDR);
+    rp.writeUint32(DMA + 0x08, N);
+    rp.writeUint32(DMA + 0x0c, 1 | (1 << 4) | (16 << 15)); // EN, INCR_READ, DREQ_SPI0_TX: trigger
+    // The last frame leaves the wire N frame times (16 us each) after the first.
+    clock.advance(N * 16 - 20);
+    expect(rp.readUint32(SSPSR) & BSY).toBe(BSY);
+    clock.advance(120);
+    expect(rp.readUint32(SSPSR) & BSY).toBe(0);
+    expect(sent).toEqual(Array.from({ length: N }, (_, i) => i));
+    expect(rp.readUint32(DMA + 0x08)).toBe(0);
+  });
 });
 
 describe('PIO cycle counter fast path', () => {

@@ -86,6 +86,22 @@ class PWMChannel {
   topUpdated = false;
   tickCounter = 0;
   divMode = PWMDivMode.FreeRunning;
+  private quiet = false;
+
+  /**
+   * The slice's pins only feed something that follows the duty cycle (CC / TOP), such as an audio
+   * low-pass filter, and nobody watches their logic level: skip the compare-edge alarms and pin
+   * toggles, which at audio PWM rates cost tens of thousands of events per simulated second.
+   * Wrap (interrupt, DREQ, double-buffered CC / TOP) still runs exactly.
+   */
+  get quietOutputs() {
+    return this.quiet;
+  }
+  set quietOutputs(value: boolean) {
+    this.quiet = value;
+    this.alarmA.enable = !value;
+    this.alarmB.enable = !value;
+  }
 
   // GPIO pin indices: Table 525. Mapping of PWM channels to GPIO pins on RP2040
   // (RP2350: slices 8-11 are on GPIO 32-39 and 40-47 only exist on the RP2350B.)
@@ -195,7 +211,7 @@ class PWMChannel {
   private wrap() {
     this.pwm.channelInterrupt(this.index);
     this.updateDoubleBuffered();
-    if (!(this.csr & CSR_PH_CORRECT)) {
+    if (!this.quiet && !(this.csr & CSR_PH_CORRECT)) {
       this.setA(this.alarmA.target > 0);
       this.setB(this.alarmB.target > 0);
     }

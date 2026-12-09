@@ -57,6 +57,8 @@ export function overlaps(b: { start: number; end: number; segs: number[] }, lo: 
 
 export class RvJit {
   readonly blocks = new Map<number, Block>();
+  /** Wall time spent compiling blocks (ms), so a host's pacing can tell it from running them. */
+  compileMs = 0;
   /**
    * Direct-mapped dispatch cache in front of `blocks`. pcs are above V8's small-integer range,
    * so a Map lookup hashes a boxed double; the hart looks a pc up here first. A slot whose tag
@@ -94,7 +96,12 @@ export class RvJit {
       this.hitc[i] = h + 1;
       return null;
     }
-    const b = this.never.has(pc) ? null : this.compile(pc, bus);
+    let b: Block | null = null;
+    if (!this.never.has(pc)) {
+      const t = performance.now();
+      b = this.compile(pc, bus);
+      this.compileMs += performance.now() - t;
+    }
     if (!b) {
       this.never.add(pc);
       this.hitc[i] = -1;

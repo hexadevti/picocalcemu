@@ -342,7 +342,15 @@ export interface HartHost {
   wjit?: WasmJit;
   /** Where the hart keeps its registers (NREGS words; see wjit.ts). */
   regs?: (hartId: number) => Int32Array;
+  /**
+   * A delay loop on mcycle (see Hart.cycleWait) has been fast-forwarded by `cycles` cycles: the
+   * core should now sit out that much simulated time.
+   */
+  onCycleWait?(hart: Hart, cycles: number): void;
 }
+
+/** Shortest mcycle delay worth fast-forwarding (cycles left); shorter ones just spin. */
+const CYCLE_WAIT_MIN = 64;
 
 export class Hart {
   /**
@@ -610,6 +618,51 @@ export class Hart {
    * Gives up the rest of the current run() slice after the instruction in flight, as if the core
    * had stalled: used to fast-forward loops that only wait for time to pass.
    */
+  /**
+   * `csrr X, mcycle` at `pc` that just read `now` into X. If it heads a delay loop
+   *   pc: csrr X, mcycle; sub X, X, A (or c.sub); bltu X, B, pc
+   * that has more than CYCLE_WAIT_MIN cycles to go, the counter jumps to the loop's end and the
+   * host parks the core for that long: the loop exits on its next pass, as it would have after
+   * spinning, without the host emulating every pass (ESP-ROM's ets_delay_us is one).
+   */
+  private cycleWait(pc: number, rd: number, now: number) {
+    // Matched afresh each time (a few reads, next to an interpreted CSR access): code in RAM may change.
+    const regs = this.matchDelayLoop(pc, rd);
+    if (regs === 0) return;
+    const x = this.x;
+    const left = (x[regs & 0xff] >>> 0) - (((now - x[regs >>> 8]) | 0) >>> 0);
+    if (left <= CYCLE_WAIT_MIN) return;
+    this.cycles += left;
+    this.host.onCycleWait!(this, left);
+  }
+
+  /** (A << 8) | B if `pc` heads a delay loop on X = `rd` (see cycleWait), else 0. */
+  private matchDelayLoop(pc: number, rd: number): number {
+    const bus = this.bus;
+    let at = pc + 4;
+    let a: number;
+    const h = bus.read16(at) & 0xffff;
+    if ((h & 0xfc63) === 0x8c01) {
+      // c.sub rd', rs2'
+      if (((h >>> 7) & 7) + 8 !== rd) return 0;
+      a = ((h >>> 2) & 7) + 8;
+      at += 2;
+    } else {
+      const w = bus.read32(at);
+      if ((w & 0xfe00707f) !== 0x40000033 || ((w >>> 7) & 31) !== rd || ((w >>> 15) & 31) !== rd) return 0;
+      a = (w >>> 20) & 31;
+      at += 4;
+    }
+    const w = bus.read32(at);
+    if ((w & 0x707f) !== 0x6063 || ((w >>> 15) & 31) !== rd) return 0; // bltu X, B
+    const off =
+      (((w >> 31) << 12) | (((w >>> 7) & 1) << 11) | (((w >>> 25) & 0x3f) << 5) | (((w >>> 8) & 0xf) << 1)) | 0;
+    if (at + off !== pc) return 0;
+    const b = (w >>> 20) & 31;
+    if (!a || !b || a === rd || b === rd) return 0;
+    return (a << 8) | b;
+  }
+
   requestYield() {
     this.yieldNow = true;
     this.clicSeen = -2; // forces the per-instruction interrupt check, which sees yieldNow
@@ -937,6 +990,7 @@ export class Hart {
           }
           this.cycles -= n;
           if (rd) x[rd] = old;
+          if (n_ === CSR.mcycle && rd && f3 === 2 && !rs1 && this.host.onCycleWait) this.cycleWait(pc, rd, old);
           break;
         }
         case 0x2f: {

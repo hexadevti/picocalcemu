@@ -20,6 +20,8 @@ export class ClockAlarm implements IAlarm {
   }
 
   cancel(): void {
+    // A fired alarm is already off the list (fireAlarms): skip the walk.
+    if (!this.scheduled) return;
     this.clock.unlinkAlarm(this);
     this.scheduled = false;
   }
@@ -100,6 +102,7 @@ export class SimulationClock implements IClock {
     while (alarm && alarm.nanos <= targetNanos) {
       this.nextAlarm = alarm.next;
       this.nanosCounter = alarm.nanos;
+      alarm.scheduled = false;
       alarm.callback();
       alarm = this.nextAlarm;
     }

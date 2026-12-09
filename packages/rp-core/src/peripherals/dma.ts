@@ -194,6 +194,8 @@ export class RPDMAChannel {
   private chainTo = 0;
   private ringMask = 0;
   private transferFn: () => void = () => 0;
+  /** Inside transferFn: a pump (pumpOne) from the peripheral it writes would repeat the transfer. */
+  private transferring = false;
   private transferAlarm;
   /** RP2350 TRANS_COUNT.MODE: 0 normal, 1 trigger self, 0xf endless. */
   private countMode = 0;
@@ -287,7 +289,11 @@ export class RPDMAChannel {
     ) {
       this.dma.clearDREQ(treqValue);
     }
+    // The write may start a peripheral burst that pumps this channel (RPDMA.pump): not before its
+    // addresses and count have moved on.
+    this.transferring = true;
     this.transferFn();
+    this.transferring = false;
     if (ctrl & L.incrRead) {
       const step = ctrl & L.incrReadRev ? -dataSize : dataSize;
       if (ringMask && !(ctrl & L.ringSel)) {
@@ -326,6 +332,19 @@ export class RPDMAChannel {
       }
       return false;
     }
+  }
+
+  /** Transfers left before the channel stops (Infinity in endless mode, 0 while idle). */
+  get remaining() {
+    if (!(this.ctrl & this.L.busy)) return 0;
+    return this.countMode === 0xf ? Infinity : this.transCount;
+  }
+
+  /** One transfer on behalf of the peripheral that paces this channel (RPDMA.pump); false if idle. */
+  pumpOne(): boolean {
+    if (!(this.ctrl & this.L.busy) || this.transferring) return false;
+    this.transferOne();
+    return true;
   }
 
   scheduleTransfer() {
@@ -655,6 +674,22 @@ export class RPDMA extends BasePeripheral implements Peripheral {
   /** Whether an active channel is paced by the given DREQ (i.e. something is draining that FIFO). */
   isListening(dreqChannel: DREQChannel) {
     return this.listenersOf(dreqChannel).length > 0;
+  }
+
+  /**
+   * Performs one transfer of the first active channel paced by `dreqChannel` now, for a peripheral
+   * that consumes data faster than per-transfer alarms would deliver it (RPSPI's timed burst).
+   * False if no channel is paced by it.
+   */
+  pump(dreqChannel: DREQChannel): boolean {
+    const listeners = this.listenersOf(dreqChannel);
+    return listeners.length > 0 && listeners[0].pumpOne();
+  }
+
+  /** Transfers the first active channel paced by `dreqChannel` has left (0: none, Infinity: endless). */
+  pumpable(dreqChannel: DREQChannel): number {
+    const listeners = this.listenersOf(dreqChannel);
+    return listeners.length > 0 ? listeners[0].remaining : 0;
   }
 
   clearDREQ(dreqChannel: DREQChannel) {

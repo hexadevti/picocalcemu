@@ -29,6 +29,11 @@ const moduleSel = $<HTMLSelectElement>('module');
 buildKeyboard(keyboardEl);
 layoutDevice(canvas, led, $<HTMLButtonElement>('power'), $<HTMLDivElement>('vol-wheel'));
 
+// Offline support (built site only: in development the service worker would serve stale modules).
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch((err) => console.warn('service worker:', err));
+}
+
 const worker = new Worker(new URL('./emu.worker.ts', import.meta.url), { type: 'module' });
 const send = (msg: ToWorker, transfer: Transferable[] = []) => worker.postMessage(msg, transfer);
 
@@ -49,7 +54,7 @@ moduleSel.value = currentModule;
 const DEFAULT_FIRMWARE: Record<'rp2040' | 'rp2350' | 'esp32p4', string> = {
   rp2040: 'picocalc_helloworld.bin',
   rp2350: 'PicoMite_PICO2_V6.00.03_PicoCalc.uf2',
-  esp32p4: 'emu8_picocalc_p4.bin',
+  esp32p4: 'PicoMultiLoader-v1.3.1-esp32p4-full.bin',
 };
 const firmwareCache = new Map<string, Promise<ArrayBuffer>>();
 
@@ -129,6 +134,10 @@ charging.addEventListener('change', sendBattery);
 let audioCtx: AudioContext | null = null;
 let audioNode: AudioWorkletNode | null = null;
 let gainNode: GainNode | null = null;
+/** The worklet end of the worker's audio channel, until it is sent. */
+let audioPortForWorker: MessagePort | null = null;
+/** Worklet health over the last second, for the stats line. */
+let audioStats = '';
 
 // Volume thumbwheel: on the real PicoCalc it is an analog pot in front of the amplifier, so it
 // scales the output here and never reaches the emulated firmware.
@@ -203,13 +212,24 @@ async function startAudio() {
       audioNode = new AudioWorkletNode(ac, 'picocalc-audio', { outputChannelCount: [2] });
       gainNode = new GainNode(ac, { gain: volumeGain() });
       audioNode.connect(gainNode).connect(ac.destination);
+      // Samples go from the worker straight to the worklet: relayed through this thread they
+      // arrived in clumps whenever it was busy drawing.
+      const ch = new MessageChannel();
+      audioNode.port.postMessage({ port: ch.port1 }, [ch.port1]);
+      audioPortForWorker = ch.port2;
+      audioNode.port.onmessage = (e: MessageEvent<{ drops: number; skips: number; queueMs: number }>) => {
+        const { drops, skips, queueMs } = e.data;
+        audioStats = ` · audio ${queueMs.toFixed(0)} ms` + (drops ? ` · ${drops} dropouts` : '') + (skips ? ` · ${skips} skips` : '');
+      };
       audioCtx = ac;
     })();
     await audioStarting;
   }
   if (!soundOn) return;
   await audioCtx!.resume();
-  send({ t: 'audio', enabled: true });
+  const port = audioPortForWorker;
+  audioPortForWorker = null;
+  send({ t: 'audio', enabled: true, ...(port ? { port } : {}) }, port ? [port] : []);
   showSound();
 }
 async function setSound(on: boolean) {
@@ -305,10 +325,34 @@ function releaseEverything() {
 const latched = new Set<string>();
 const pointerKeys = new Map<number, string>();
 
+// Haptic tick for touch presses, like the click of a PicoCalc key. Android has the Vibration API.
+// iOS Safari does not, but toggling a native switch control makes its own haptic tick, so a
+// hidden one is clicked there instead.
+let hapticLabel: HTMLLabelElement | null = null;
+function haptic() {
+  if (typeof navigator.vibrate === 'function') {
+    navigator.vibrate(12);
+    return;
+  }
+  if (!hapticLabel) {
+    hapticLabel = document.createElement('label');
+    hapticLabel.hidden = true;
+    const sw = document.createElement('input');
+    sw.type = 'checkbox';
+    sw.setAttribute('switch', '');
+    hapticLabel.append(sw);
+    document.body.append(hapticLabel);
+  }
+  hapticLabel.click();
+}
+
 keyboardEl.addEventListener('pointerdown', (e) => {
   const el = (e.target as HTMLElement).closest<HTMLElement>('[data-key]');
   if (!el) return;
   e.preventDefault();
+  if (e.pointerType !== 'mouse') haptic();
+  // Plain focus() on purpose: preventScroll here, together with forcing window.scrollTo(0, 0) on
+  // scroll, was tried for the phone layouts and broke the page on a real iPhone.
   device.focus();
   const id = el.dataset.key!;
   if (MODIFIERS.has(id)) {
@@ -346,7 +390,41 @@ const endPointer = (e: PointerEvent) => {
 keyboardEl.addEventListener('pointerup', endPointer);
 keyboardEl.addEventListener('pointercancel', endPointer);
 
-$<HTMLButtonElement>('power').addEventListener('click', () => send({ t: 'key', id: 'power', down: true }));
+// Power button: a click is the power key (or powers a switched-off device on); holding it for a
+// second resets the module.
+const powerBtn = $<HTMLButtonElement>('power');
+const POWER_HOLD_MS = 1000;
+let powerHoldTimer: ReturnType<typeof setTimeout> | undefined;
+/** Set when the hold fired, so the click that ends the press is not also a power key. */
+let powerHeld = false;
+powerBtn.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'mouse') haptic();
+  powerHeld = false;
+  clearTimeout(powerHoldTimer);
+  powerHoldTimer = setTimeout(() => {
+    powerHeld = true;
+    haptic();
+    send({ t: 'reset' });
+  }, POWER_HOLD_MS);
+});
+for (const ev of ['pointerup', 'pointercancel', 'pointerleave'] as const) {
+  powerBtn.addEventListener(ev, () => clearTimeout(powerHoldTimer));
+}
+powerBtn.addEventListener('click', () => {
+  if (powerHeld) powerHeld = false;
+  // Switched off by the firmware: a press powers the device on again (a power-on reset).
+  else if (device.classList.contains('off')) send({ t: 'reset' });
+  else send({ t: 'key', id: 'power', down: true });
+});
+// Keys held while the module resets stay held, as on the real PicoCalc, where holding F5 or Up
+// while powering on enters the bootloader's flasher. A mouse press must therefore not move the
+// focus to the button: the device losing focus releases every held key.
+powerBtn.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  focusDevice();
+});
+// A long press on a touch screen would otherwise open the context menu.
+powerBtn.addEventListener('contextmenu', (e) => e.preventDefault());
 
 // PC keyboard (when the device has focus)
 device.tabIndex = 0;
@@ -390,6 +468,60 @@ window.addEventListener('blur', () => releaseEverything());
 const card = createCardUi(send, logWrite);
 const fwName = $<HTMLSpanElement>('fw-name');
 
+/**
+ * Resolves once the page is completely drawn: everything it loads (the device photo included),
+ * its fonts, the first firmware, then two frames so the result is on screen. Never rejects.
+ */
+async function uiDrawn(firstBoot: Promise<unknown>) {
+  const loaded = document.readyState === 'complete' ? null : new Promise((r) => window.addEventListener('load', r, { once: true }));
+  const photo = new Image();
+  photo.src = '/picocalc.webp';
+  await Promise.allSettled([loaded, photo.decode(), document.fonts.ready, firstBoot]);
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+}
+
+// ---- SD card download progress (first visit, or Format + restore stock files) ---------------
+const seedOsd = $<HTMLDivElement>('seed-osd');
+const seedTitle = $<HTMLDivElement>('seed-title');
+const seedBar = $<HTMLDivElement>('seed-bar');
+const seedFill = $<HTMLSpanElement>('seed-fill');
+const seedText = $<HTMLDivElement>('seed-text');
+let seedHideTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Lays the overlay over the LCD; the LCD moves between layouts, so follow its box. */
+function placeSeedOsd() {
+  const r = canvas.getBoundingClientRect();
+  if (!r.width) return;
+  Object.assign(seedOsd.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+}
+window.addEventListener('resize', () => !seedOsd.hidden && placeSeedOsd());
+
+function showSeed(msg: Extract<FromWorker, { t: 'seed' }>) {
+  const mb = (n: number) => (n / 1048576).toFixed(1);
+  const pct = msg.total ? Math.round((msg.done / msg.total) * 100) : 100;
+  clearTimeout(seedHideTimer);
+  seedOsd.hidden = false;
+  seedOsd.classList.remove('finished');
+  placeSeedOsd();
+  seedFill.style.width = `${pct}%`;
+  seedBar.setAttribute('aria-valuenow', String(pct));
+  if (msg.state === 'progress') {
+    seedTitle.textContent = 'Downloading SD card…';
+    seedText.textContent = `${mb(msg.done)} of ${mb(msg.total)} MB · ${pct}%`;
+    return;
+  }
+  seedTitle.textContent = msg.failed ? 'SD card ready, with errors' : 'SD card ready';
+  seedText.textContent = msg.failed
+    ? `${msg.failed} of ${msg.files} files could not be downloaded (see Emulator log)`
+    : `${msg.files} files · ${mb(msg.total)} MB`;
+  if (msg.failed) logWrite(`[sd card] ${msg.failed} of ${msg.files} stock files failed to download; Format + restore stock files retries.\n`);
+  // Fade out, then hide.
+  seedHideTimer = setTimeout(() => {
+    seedOsd.classList.add('finished');
+    seedHideTimer = setTimeout(() => (seedOsd.hidden = true), 450);
+  }, msg.failed ? 5000 : 1200);
+}
+
 worker.onmessage = (ev: MessageEvent<FromWorker>) => {
   const msg = ev.data;
   if (card.handle(msg)) return;
@@ -399,7 +531,10 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       fwName.title = msg.fromFlash ? 'Running from saved flash' : 'Default firmware (not saved)';
       break;
     case 'ready':
-      void boot().then(sendBattery);
+      void uiDrawn(boot().then(sendBattery)).then(() => send({ t: 'uiReady' }));
+      break;
+    case 'seed':
+      showSeed(msg);
       break;
     case 'frame':
       image.data.set(new Uint8ClampedArray(msg.pixels));
@@ -428,7 +563,7 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       audioNode?.port.postMessage(msg.samples, [msg.samples.buffer]);
       break;
     case 'stats':
-      stats.textContent = `CPU ${msg.clockMhz.toFixed(0)} MHz · ${(msg.realtime * 100).toFixed(0)}% real-time · up ${(msg.uptimeMs / 1000).toFixed(1)} s`;
+      stats.textContent = `CPU ${msg.clockMhz.toFixed(0)} MHz · ${(msg.realtime * 100).toFixed(0)}% real-time · up ${(msg.uptimeMs / 1000).toFixed(1)} s${soundOn ? audioStats : ''}`;
       break;
     case 'error':
       stats.textContent = 'crashed';
@@ -474,6 +609,109 @@ $<HTMLButtonElement>('panel-close').addEventListener('click', () => showOptions(
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && document.body.classList.contains('panel-open') && !help.open) showOptions(false);
 });
+
+// ---- Phone full screen ------------------------------------------------------------------------
+// Phones only (the CSS media query shows the button): the device photo gives way to an LCD as wide
+// as the screen and a keyboard stretched over the rest. Where the browser has element fullscreen,
+// its own bars are hidden too.
+const PHONE_FULL_KEY = 'picocalc.phoneFull';
+const phoneFullBtn = $<HTMLButtonElement>('phone-full-btn');
+function setPhoneFull(on: boolean) {
+  document.body.classList.toggle('phone-full', on);
+  phoneFullBtn.textContent = on ? '✕ Exit full screen' : '⛶ Full screen';
+  phoneFullBtn.setAttribute('aria-pressed', String(on));
+  localStorage.setItem(PHONE_FULL_KEY, on ? 'on' : 'off');
+}
+phoneFullBtn.addEventListener('click', () => {
+  const on = !document.body.classList.contains('phone-full');
+  setPhoneFull(on);
+  if (!document.fullscreenEnabled) return;
+  if (on && !document.fullscreenElement) {
+    document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+  } else if (!on && document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  }
+});
+if (localStorage.getItem(PHONE_FULL_KEY) === 'on') setPhoneFull(true);
+
+// ---- No text selection on the device ------------------------------------------------------------
+// Dragging or double-clicking the screen must not select page text (CSS user-select alone does not
+// stop a selection that starts on the canvas and lands on the panel, nor iOS's double-tap select).
+const selectable = (t: EventTarget | null) => t instanceof Element && !!t.closest('.panel, .help');
+document.addEventListener('selectstart', (e) => {
+  if (!selectable(e.target)) e.preventDefault();
+});
+document.addEventListener('dblclick', (e) => {
+  if (!selectable(e.target)) {
+    e.preventDefault();
+    getSelection()?.removeAllRanges();
+  }
+});
+// Touches on the device (keys, LCD, volume wheel) are handled through pointer events, so their
+// default action is cancelled: otherwise a double tap on a key opens the iOS text magnifier, and
+// a double tap anywhere zooms. The power button is left out because it works through 'click',
+// which a cancelled touch would not produce.
+// The mouse equivalent: a press on the LCD must not begin a drag-selection.
+for (const ev of ['touchstart', 'touchend'] as const) {
+  device.addEventListener(
+    ev,
+    (e) => {
+      if (!(e.target as Element).closest('.power-btn')) e.preventDefault();
+    },
+    { passive: false },
+  );
+}
+canvas.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  focusDevice();
+});
+
+// ---- Layout debug (?debug in the URL) ---------------------------------------------------------
+// Outlines the touch areas and prints the viewport numbers, for a screenshot from a real phone.
+if (new URLSearchParams(location.search).has('debug')) {
+  const style = document.createElement('style');
+  style.textContent =
+    '.key{outline:1px solid red!important}.vol-wheel,.power-btn,.stage{outline:1px solid cyan!important}' +
+    '#dbg{position:fixed;left:4px;top:40%;z-index:99;font:10px/1.3 monospace;color:#0f0;background:#000c;' +
+    'padding:4px;white-space:pre;pointer-events:none}' +
+    '#dbg-probe{position:fixed;visibility:hidden;top:env(safe-area-inset-top);bottom:env(safe-area-inset-bottom);height:100dvh}';
+  document.head.append(style);
+  const box = document.createElement('div');
+  box.id = 'dbg';
+  const probe = document.createElement('div');
+  probe.id = 'dbg-probe';
+  document.body.append(box, probe);
+  let lastTouch = '';
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      const t = e.target as HTMLElement;
+      lastTouch = `${Math.round(e.clientX)},${Math.round(e.clientY)} -> ${t.dataset?.key ?? t.id ?? t.className}`;
+    },
+    true,
+  );
+  const rect = (sel: string) => {
+    const r = document.querySelector(sel)?.getBoundingClientRect();
+    return r ? `${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}` : '-';
+  };
+  setInterval(() => {
+    const vv = window.visualViewport;
+    const cs = getComputedStyle(probe);
+    box.textContent = [
+      `inner ${innerWidth}x${innerHeight} scroll ${Math.round(scrollX)},${Math.round(scrollY)}`,
+      `vv ${vv ? `${Math.round(vv.width)}x${Math.round(vv.height)} off ${Math.round(vv.offsetLeft)},${Math.round(vv.offsetTop)} z${vv.scale.toFixed(2)}` : '-'}`,
+      `screen ${screen.width}x${screen.height} dvh ${cs.height}`,
+      `safe top ${cs.top} bottom ${cs.bottom}`,
+      `standalone ${(navigator as unknown as { standalone?: boolean }).standalone ?? '-'} fs ${!!document.fullscreenElement}`,
+      `stage ${rect('.stage')}`,
+      `device ${rect('.device')}`,
+      `lcd ${rect('#lcd')}`,
+      `key q ${rect('[data-key="q"]')}`,
+      `bar ${rect('.phone-bar')}`,
+      `touch ${lastTouch}`,
+    ].join('\n');
+  }, 300);
+}
 
 // ---- Help -----------------------------------------------------------------------------------
 // A modal <dialog>: the page behind it is inert, so keys don't reach the PicoCalc while it is open.
