@@ -974,3 +974,51 @@ button:hover,
     }
   }
 }
+
+/* Install hint (install.ts): phones only, over the top of the device, clear of the notch. */
+.install-hint {
+  position: fixed;
+  z-index: 100;
+  top: calc(env(safe-area-inset-top) + 8px);
+  left: calc(env(safe-area-inset-left) + 8px);
+  right: calc(env(safe-area-inset-right) + 8px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 14px;
+  border-radius: 12px;
+  background: rgba(20, 22, 24, 0.95);
+  color: #e8e8e8;
+  font: 14px/1.35 system-ui, sans-serif;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+}
+.install-hint p {
+  flex: 1;
+  margin: 0;
+}
+.install-share {
+  width: 1.2em;
+  height: 1.2em;
+  vertical-align: -0.25em;
+  color: #4ea1ff;
+}
+.install-hint button {
+  flex: none;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.install-go {
+  padding: 8px 14px;
+  background: var(--shift);
+  color: #102012;
+  font-weight: 600;
+}
+.install-close {
+  width: 32px;
+  height: 32px;
+  background: transparent;
+  color: #aaa;
+  font-size: 16px;
+}

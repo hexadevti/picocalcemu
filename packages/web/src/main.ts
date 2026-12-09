@@ -11,6 +11,7 @@ import {
 import type { FromWorker, ToWorker } from './protocol';
 import { createCardUi } from './files';
 import { buildKeyboard, layoutDevice, MODIFIERS } from './skin';
+import { setupInstallHint } from './install';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -33,6 +34,7 @@ layoutDevice(canvas, led, $<HTMLButtonElement>('power'), $<HTMLDivElement>('vol-
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch((err) => console.warn('service worker:', err));
 }
+setupInstallHint();
 
 const worker = new Worker(new URL('./emu.worker.ts', import.meta.url), { type: 'module' });
 const send = (msg: ToWorker, transfer: Transferable[] = []) => worker.postMessage(msg, transfer);
