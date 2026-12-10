@@ -378,6 +378,11 @@ function schedule(delayMs = 0) {
 let lineWall = 0;
 let lineSim = 0;
 
+/** Key held through a 'bootLoader' reset, and the emulated time it is released at. */
+const LOADER_KEY = 'up';
+const LOADER_HOLD_MS = 1500;
+let loaderKeyUntil: number | undefined;
+
 function resetLine() {
   lineWall = performance.now();
   lineSim = board ? board.uptimeMs : 0;
@@ -419,6 +424,10 @@ function tick() {
     return;
   }
   const sim = b.uptimeMs - simBefore;
+  if (loaderKeyUntil !== undefined && b.uptimeMs >= loaderKeyUntil) {
+    loaderKeyUntil = undefined;
+    b.keyUp(LOADER_KEY);
+  }
   if (realtimeClock) {
     // JIT compiling is a one-off cost a slower CPU would not save (it only stretches boot, when
     // most of it happens): it is not load. (compileMs starts over when a P4's SoC is rebuilt.)
@@ -555,6 +564,15 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
       break;
     case 'reset':
       board?.reset();
+      post({ t: 'power', on: true });
+      break;
+    case 'bootLoader':
+      if (!board) break;
+      // The held-key set survives the reset, so the loader sees Up held while it starts. It is
+      // let go after some emulated time, however slowly the host runs.
+      board.keyDown(LOADER_KEY);
+      board.reset();
+      loaderKeyUntil = board.uptimeMs + LOADER_HOLD_MS;
       post({ t: 'power', on: true });
       break;
     case 'pause':

@@ -111,6 +111,7 @@ $<HTMLButtonElement>('erase-flash').addEventListener('click', () => {
 });
 
 $<HTMLButtonElement>('reset').addEventListener('click', () => send({ t: 'reset' }));
+$<HTMLButtonElement>('boot-loader').addEventListener('click', () => send({ t: 'bootLoader' }));
 
 let paused = false;
 const pauseBtn = $<HTMLButtonElement>('pause');

@@ -45,6 +45,8 @@ export type ToWorker =
   | { t: 'key'; id: string; down: boolean }
   | { t: 'releaseAll' }
   | { t: 'reset' }
+  /** Power-on reset with Up held, as holding Up while switching on enters the loader's menu. */
+  | { t: 'bootLoader' }
   | { t: 'pause'; paused: boolean }
   | { t: 'uart'; bytes: number[] }
   | { t: 'battery'; percent: number; charging: boolean }
